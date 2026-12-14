@@ -137,6 +137,26 @@ interface SubBin {
   id: string;
   name: string;
   keywords: string[];
+  /** Repris d'un dossier du disque : un fichier rangé dans un dossier de ce nom y va aussi */
+  folder?: string;
+}
+
+/** Conditions d'une règle : toutes doivent être vraies (en plus de l'extension) ; prioritaires sur le tri standard */
+export interface BinConditions {
+  minDuration?: number; // secondes
+  maxDuration?: number;
+  fps?: number[]; // cadences acceptées
+  minShortSide?: number; // plus petit côté de l'image en pixels (2160 = 4K)
+  orientation?: 'horizontal' | 'vertical' | 'square';
+  pathContains?: string[]; // morceaux du chemin du fichier (dossier de tournage, carte...)
+  dateFrom?: string; // AAAA-MM-JJ, date du fichier
+  dateTo?: string;
+}
+/** Actions appliquées à un fichier quand le tri le range dans ce chutier */
+export interface BinActions {
+  label?: number; // libellé de couleur Premiere (0-15)
+  rename?: string; // modèle : {nom} {date} {heure} {chutier}
+  comment?: string;
 }
 
 interface BinRule {
@@ -151,6 +171,8 @@ interface BinRule {
   keywords?: string[];
   /** Sous-chutiers : un fichier du chutier dont le nom contient un mot-clé y est rangé */
   subBins?: SubBin[];
+  conditions?: BinConditions;
+  actions?: BinActions;
   criteria: {
     hasVideo?: boolean;
     audioChannelsMin?: number;
@@ -1099,7 +1121,7 @@ export async function scanPremiereProjectMemory(): Promise<PremiereProjectScanRe
  * Auto-Binning intelligent avec reconnaissance des dossiers existants
  * (rushes/rush, musique/sfx, seq/sequences, assets/cache, etc.)
  */
-export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Promise<any> {
+export async function executeDirectAutoBinningInPremiere(rules: BinRule[], opts: { dryRun?: boolean } = {}): Promise<any> {
   const rulesJson = JSON.stringify(
     rules.map((r) => ({
       role: roleOfRule(r),
@@ -1107,8 +1129,12 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
       extensions: r.extensions,
       keywords: (r.keywords || []).map((k) => k.toLowerCase()),
       subs: (r.subBins || [])
-        .filter((s) => s.name && s.keywords.length > 0)
-        .map((s) => ({ name: s.name, keywords: s.keywords.map((k) => k.toLowerCase()) })),
+        .filter((s) => s.name && (s.keywords.length > 0 || s.folder))
+        .map((s) => ({ name: s.name, keywords: s.keywords.map((k) => k.toLowerCase()), folder: (s.folder || '').toLowerCase() })),
+      cond: compactBinConditions(r.conditions),
+      actions: hasBinActions(r.actions)
+        ? { label: r.actions!.label ?? -1, rename: r.actions!.rename || '', comment: r.actions!.comment || '' }
+        : null,
     }))
   );
 
@@ -1124,6 +1150,9 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
         }
 
         var TICKS_PER_SECOND = 254016000000;
+        // aperçu : on calcule la destination de chaque élément sans rien déplacer, créer ni supprimer
+        var DRY = ${opts.dryRun ? 'true' : 'false'};
+        var plan = [];
         // Règles du panneau : { role, name, extensions }. role vide = chutier personnalisé
         var RULES = ${rulesJson};
 
@@ -1140,12 +1169,14 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
 
         var roleRule = {};
         var customRules = [];
+        var condRules = []; // règles à conditions (durée, cadence, définition, chemin, date) : examinées en premier
         for (var r = 0; r < RULES.length; r++) {
           var rule = RULES[r];
           var exts = {};
           for (var e = 0; e < rule.extensions.length; e++) exts[String(rule.extensions[e]).toLowerCase()] = true;
           rule.extSet = exts;
           if (!rule.keywords) rule.keywords = [];
+          if (rule.cond) condRules.push(rule);
           if (rule.role && ROLE_KEYWORDS[rule.role]) { if (!roleRule[rule.role]) roleRule[rule.role] = rule; }
           // un chutier personnalisé avec mots-clés ne prend que les fichiers dont le nom correspond
           else if (rule.keywords.length === 0) customRules.push(rule);
@@ -1158,9 +1189,17 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
           return false;
         }
 
+        // chutiers gérés par Premiere ou un autre outil (modèles d'animations graphiques, Animation Composer, Kiru) :
+        // jamais réutilisés par mot-clé (« graph » reconnaissait « animations graphiques »)
+        function isProtectedBinName(lower) {
+          return lower.indexOf("animations graphiques") !== -1 || lower.indexOf("motion graphics template") !== -1 ||
+            lower.indexOf("animation composer") !== -1 || lower.indexOf("kiru") === 0;
+        }
+
         function isLegacyBinName(lower) {
           // Chutier "son seul" supprimé et ancien chutier mixte musique+sfx : vidés puis supprimés
-          if (lower.indexOf("son seul") !== -1 || lower.indexOf("son_seul") !== -1 || lower.indexOf("tournage") !== -1) return true;
+          if (lower.indexOf("son seul") !== -1 || lower.indexOf("son_seul") !== -1) return true;
+          if (lower.indexOf("tournage") !== -1 && lower.indexOf("son") !== -1) return true;
           var hasMusic = lower.indexOf("musique") !== -1 || lower.indexOf("music") !== -1;
           var hasSfx = lower.indexOf("sfx") !== -1 || lower.indexOf("bruitage") !== -1;
           return hasMusic && hasSfx;
@@ -1187,6 +1226,7 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
           }
           for (i = 0; i < rootBins.length && !found; i++) {
             lower = rootBins[i].name.toLowerCase();
+            if (isProtectedBinName(lower)) continue;
             var excluded = false;
             for (k = 0; k < target.exclude.length; k++) if (lower.indexOf(target.exclude[k]) !== -1) excluded = true;
             if (excluded) continue;
@@ -1227,12 +1267,97 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
           return rule.role && roleRule[rule.role] === rule ? roleTarget(rule.role) : customTarget(rule);
         }
         // Premier sous-chutier de la règle dont un mot-clé apparaît dans le nom
-        function subFor(rule, nameLow) {
+        function subFor(rule, nameLow, pathLow) {
           if (!rule || !rule.subs) return null;
           for (var s = 0; s < rule.subs.length; s++) {
-            if (matchesAny(rule.subs[s].keywords, nameLow)) return rule.subs[s];
+            var sb = rule.subs[s];
+            if (matchesAny(sb.keywords, nameLow)) return sb;
+            if (sb.folder && pathLow && pathLow.indexOf("/" + sb.folder + "/") !== -1) return sb;
           }
           return null;
+        }
+
+        // ---- informations d'un média, lues seulement si une condition en a besoin ----
+        var infoCache = {};
+        function infoOf(item) {
+          var k = String(item.nodeId);
+          if (!infoCache[k]) infoCache[k] = { dur: -2, fps: -2, w: -2, h: -1, date: -2 };
+          return infoCache[k];
+        }
+        function columnValue(md, id) {
+          var at = md.indexOf('"' + id + '"');
+          if (at < 0) return "";
+          var end = md.indexOf("}", at), v = md.indexOf('"ColumnValue"', at);
+          if (v < 0 || (end >= 0 && v > end)) return "";
+          var q1 = md.indexOf('"', md.indexOf(":", v) + 1), q2 = md.indexOf('"', q1 + 1);
+          return q1 >= 0 && q2 > q1 ? md.substring(q1 + 1, q2) : "";
+        }
+        function fpsOf(item, inf) {
+          if (inf.fps === -2) {
+            inf.fps = -1;
+            try { var fi = item.getFootageInterpretation(); if (fi && fi.frameRate >= 1) inf.fps = fi.frameRate; } catch (e) {}
+          }
+          return inf.fps;
+        }
+        function sizeOf(item, inf) {
+          if (inf.w === -2) {
+            inf.w = -1;
+            try {
+              var vi = columnValue(item.getProjectColumnsMetadata(), "Column.Intrinsic.VideoInfo");
+              var m = vi.match(/(\\d{2,5})\\s*[xX\\u00d7]\\s*(\\d{2,5})/);
+              if (m) { inf.w = parseInt(m[1], 10); inf.h = parseInt(m[2], 10); }
+            } catch (e) {}
+          }
+          return inf;
+        }
+        function dateOf(p, inf) {
+          if (inf.date === -2) {
+            inf.date = -1;
+            try {
+              var f = new File(p);
+              var a = f.created ? f.created.getTime() : 0, b = f.modified ? f.modified.getTime() : 0;
+              var t = a && b ? Math.min(a, b) : (a || b);
+              if (t) inf.date = t;
+            } catch (e) {}
+          }
+          return inf.date;
+        }
+        function condOk(rule, item, p, ext, pathLow) {
+          var c = rule.cond, i;
+          if (rule.extensions.length && !rule.extSet[ext]) return false;
+          var inf = infoOf(item);
+          if (c.path && c.path.length) {
+            var hit = false;
+            for (i = 0; i < c.path.length; i++) if (pathLow.indexOf(c.path[i]) !== -1) hit = true;
+            if (!hit) return false;
+          }
+          if (c.minDur !== null || c.maxDur !== null) {
+            if (inf.dur === -2) inf.dur = mediaDurationSeconds(item);
+            if (inf.dur < 0) return false;
+            if (c.minDur !== null && inf.dur < c.minDur) return false;
+            if (c.maxDur !== null && inf.dur > c.maxDur) return false;
+          }
+          if (c.fps && c.fps.length) {
+            var fr = fpsOf(item, inf), okFps = false;
+            if (fr <= 0) return false;
+            for (i = 0; i < c.fps.length; i++) if (Math.abs(fr - c.fps[i]) < 0.01) okFps = true;
+            if (!okFps) return false;
+          }
+          if (c.minSide || c.orient) {
+            sizeOf(item, inf);
+            if (inf.w <= 0) return false;
+            if (c.minSide && Math.min(inf.w, inf.h) < c.minSide) return false;
+            if (c.orient === "vertical" && !(inf.h > inf.w)) return false;
+            if (c.orient === "horizontal" && !(inf.w > inf.h)) return false;
+            if (c.orient === "square" && inf.w !== inf.h) return false;
+          }
+          if (c.from || c.to) {
+            var t = dateOf(p, inf);
+            if (t < 0) return false;
+            if (c.from && t < c.from) return false;
+            if (c.to && t > c.to) return false;
+          }
+          return true;
         }
 
         function mediaDurationSeconds(item) {
@@ -1269,15 +1394,16 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
           var p = "";
           try { p = item.getMediaPath(); } catch (e3) {}
           var nameLow = ((p ? p.split(/[\\\\\\/]/).pop() : "") + " " + item.name).toLowerCase();
-          var target = baseTargetOf(item, p, nameLow);
+          var pathLow = p ? String(p).replace(/\\\\/g, "/").toLowerCase() : "";
+          var target = baseTargetOf(item, p, nameLow, pathLow);
           if (target && !target.sub) {
-            target.sub = subFor(target.rule, nameLow);
+            target.sub = subFor(target.rule, nameLow, pathLow);
             if (target.sub) target.keyword = true;
           }
           return target;
         }
 
-        function baseTargetOf(item, p, nameLow) {
+        function baseTargetOf(item, p, nameLow, pathLow) {
           var isSeq = false;
           try { isSeq = item.isSequence ? item.isSequence() : false; } catch (e) {}
           if (isSeq) return roleRule.seq ? roleTarget("seq") : null;
@@ -1289,13 +1415,17 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
           // les mots-clés l'emportent : d'abord ceux des chutiers (ex. "illu" -> ILLU plutôt que RUSHES),
           // puis ceux des sous-chutiers (ex. "riser" -> SFX/RISERS même si le fichier est long)
           var kt;
+          // règles à conditions d'abord (ex. « 4K », « Jour 1 », « moins de 3 s »)
+          for (var cr = 0; cr < condRules.length; cr++) {
+            if (condOk(condRules[cr], item, p, ext, pathLow)) { kt = ruleTarget(condRules[cr]); kt.keyword = true; return kt; }
+          }
           for (var kr = 0; kr < RULES.length; kr++) {
             if (!ruleAccepts(RULES[kr], ext) || !matchesAny(RULES[kr].keywords, nameLow)) continue;
             kt = ruleTarget(RULES[kr]); kt.keyword = true; return kt;
           }
           for (var sr = 0; sr < RULES.length; sr++) {
             if (!ruleAccepts(RULES[sr], ext)) continue;
-            var sub = subFor(RULES[sr], nameLow);
+            var sub = subFor(RULES[sr], nameLow, pathLow);
             if (sub) { kt = ruleTarget(RULES[sr]); kt.sub = sub; kt.keyword = true; return kt; }
           }
 
@@ -1325,6 +1455,43 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
           return null;
         }
 
+        // ---- actions de la règle : libellé, nom, commentaire ----
+        var xmpReady = false;
+        function setComment(item, text) {
+          try {
+            if (!xmpReady) {
+              if (ExternalObject.AdobeXMPScript === undefined) ExternalObject.AdobeXMPScript = new ExternalObject("lib:AdobeXMPScript");
+              xmpReady = true;
+            }
+            var uri = "http://ns.adobe.com/premierePrivateProjectMetaData/1.0/";
+            var xmp = new XMPMeta(item.getProjectMetadata());
+            xmp.setProperty(uri, "Column.PropertyText.Comment", text);
+            item.setProjectMetadata(xmp.serialize(), ["Column.PropertyText.Comment"]);
+          } catch (e) {}
+        }
+        function pad2(n) { return n < 10 ? "0" + n : String(n); }
+        var actionsDone = 0;
+        function applyActions(item, target) {
+          var a = target.rule ? target.rule.actions : null;
+          if (!a) return;
+          var p = "";
+          try { p = item.getMediaPath(); } catch (e) {}
+          if (a.label >= 0) { try { item.setColorLabel(a.label); } catch (e1) {} }
+          if (a.rename && p) {
+            // toujours depuis le nom du fichier : renommer deux fois donne le même nom
+            var base = String(p).split(/[\\\\\\/]/).pop().replace(/\\.[^.]+$/, "");
+            var t = dateOf(p, infoOf(item)), d = t > 0 ? new Date(t) : null;
+            var nm = a.rename.split("{nom}").join(base)
+              .split("{date}").join(d ? d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) : "")
+              .split("{heure}").join(d ? pad2(d.getHours()) + "h" + pad2(d.getMinutes()) : "")
+              .split("{chutier}").join(target.sub ? target.sub.name : target.name)
+              .replace(/\\s+/g, " ").replace(/^\\s+|\\s+$/g, "");
+            if (nm && nm !== item.name) { try { item.name = nm; } catch (e2) {} }
+          }
+          if (a.comment) setComment(item, a.comment);
+          actionsDone++;
+        }
+
         var moved = 0;
         var counts = { seq: 0, rushes: 0, music: 0, sfx: 0, assets: 0, exports: 0, custom: 0 };
 
@@ -1338,9 +1505,19 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
             if (!item || item.type === ProjectItemType.BIN) continue;
             var target = targetOf(item);
             if (!target || (accept && !accept(target))) continue;
+            if (DRY) {
+              var existing = getBin(target, true);
+              var already = existing && !target.sub && existing.nodeId === container.nodeId;
+              if (!already) {
+                moved++;
+                counts[target.role]++;
+                if (plan.length < 400) plan.push({ name: String(item.name), to: (existing ? existing.name : target.name + " (nouveau)") + (target.sub ? " / " + target.sub.name : ""), actions: !!(target.rule && target.rule.actions) });
+              }
+              continue;
+            }
             var bin = resolveBin(target);
             if (bin && bin.nodeId !== container.nodeId) {
-              try { item.moveBin(bin); moved++; counts[target.role]++; } catch (e) {}
+              try { item.moveBin(bin); moved++; counts[target.role]++; applyActions(item, target); } catch (e) {}
             }
           }
         }
@@ -1351,7 +1528,7 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
         var removedBins = [];
         for (var L = 0; L < legacyBins.length; L++) {
           sortChildrenOf(legacyBins[L]);
-          if (legacyBins[L].children.numItems === 0) {
+          if (!DRY && legacyBins[L].children.numItems === 0) {
             var legacyName = legacyBins[L].name;
             try { legacyBins[L].deleteBin(); removedBins.push(legacyName); } catch (e4) {}
           }
@@ -1371,7 +1548,7 @@ export async function executeDirectAutoBinningInPremiere(rules: BinRule[]): Prom
           sortChildrenOf(ruleBin, function (t) { return !!t.keyword; });
         }
 
-        return JSON.stringify({ success: true, movedCount: moved, counts: counts, removedBins: removedBins });
+        return JSON.stringify({ success: true, dryRun: DRY, movedCount: moved, counts: counts, removedBins: removedBins, actionsDone: actionsDone, plan: plan, legacyBins: (function () { var n = []; for (var q = 0; q < legacyBins.length; q++) n.push(legacyBins[q].name); return n; })() });
       } catch (err) {
         return JSON.stringify({ success: false, error: err.toString() + " (ligne " + err.line + ")" });
       }
@@ -1489,6 +1666,124 @@ export function saveBinPresets(presets: BinPreset[]) {
     }
     catch {}
 }
+/** Libellés de couleur de Premiere, dans l'ordre de leurs numéros */
+export const PREMIERE_LABELS = ['Violet', 'Iris', 'Caraïbes', 'Lavande', 'Céruléen', 'Forêt', 'Rose', 'Mangue', 'Pourpre', 'Bleu', 'Sarcelle', 'Magenta', 'Hâle', 'Vert', 'Marron', 'Jaune'];
+export const PREMIERE_LABEL_COLORS = ['#a990dd', '#e384e3', '#1db9a6', '#e3bfe7', '#5ab1eb', '#4b8f52', '#ff7f9f', '#e68038', '#9c3dc2', '#3755d6', '#28a8a0', '#de3c9f', '#c8a77d', '#38a338', '#904f1f', '#e2e244'];
+const isDay = (v: any) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+/** Conditions valides seulement (code importé, formulaire) ; undefined s'il n'en reste aucune */
+export function cleanBinConditions(raw: any): BinConditions | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const num = (v: any) => (typeof v === 'number' && isFinite(v) && v >= 0 ? v : undefined);
+    const c: BinConditions = {};
+    if (num(raw.minDuration) !== undefined) c.minDuration = num(raw.minDuration);
+    if (num(raw.maxDuration) !== undefined) c.maxDuration = num(raw.maxDuration);
+    const fps = Array.isArray(raw.fps) ? raw.fps.map(Number).filter((f: number) => isFinite(f) && f > 0 && f <= 1000) : [];
+    if (fps.length) c.fps = fps.filter((f: number, i: number) => fps.indexOf(f) === i);
+    if (num(raw.minShortSide)) c.minShortSide = Math.round(raw.minShortSide);
+    if (['horizontal', 'vertical', 'square'].includes(raw.orientation)) c.orientation = raw.orientation;
+    const paths = Array.isArray(raw.pathContains) ? raw.pathContains.map((x: any) => String(x).trim()).filter(Boolean) : [];
+    if (paths.length) c.pathContains = paths;
+    if (isDay(raw.dateFrom)) c.dateFrom = raw.dateFrom;
+    if (isDay(raw.dateTo)) c.dateTo = raw.dateTo;
+    return Object.keys(c).length ? c : undefined;
+}
+export function hasBinActions(a?: BinActions): boolean {
+    return !!a && ((typeof a.label === 'number' && a.label >= 0 && a.label < 16) || !!(a.rename && a.rename.trim()) || !!(a.comment && a.comment.trim()));
+}
+export function cleanBinActions(raw: any): BinActions | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const a: BinActions = {};
+    if (typeof raw.label === 'number' && raw.label >= 0 && raw.label < 16) a.label = Math.floor(raw.label);
+    if (typeof raw.rename === 'string' && raw.rename.trim()) a.rename = raw.rename.trim().slice(0, 120);
+    if (typeof raw.comment === 'string' && raw.comment.trim()) a.comment = raw.comment.trim().slice(0, 500);
+    return hasBinActions(a) ? a : undefined;
+}
+/** Forme envoyée au script du tri : chemins en minuscules avec « / », dates en millisecondes (journée entière) */
+export function compactBinConditions(c?: BinConditions) {
+    const k = cleanBinConditions(c);
+    if (!k) return null;
+    const day = (d: string, end: boolean) => new Date(`${d}T${end ? '23:59:59.999' : '00:00:00'}`).getTime();
+    return {
+        minDur: k.minDuration ?? null,
+        maxDur: k.maxDuration ?? null,
+        fps: k.fps || [],
+        minSide: k.minShortSide || 0,
+        orient: k.orientation || '',
+        path: (k.pathContains || []).map((x) => x.replace(/\\/g, '/').toLowerCase()),
+        from: k.dateFrom ? day(k.dateFrom, false) : 0,
+        to: k.dateTo ? day(k.dateTo, true) : 0,
+    };
+}
+/** Pastilles lisibles des conditions et actions d'une règle */
+export function describeBinExtras(rule: BinRule): string[] {
+    const c = cleanBinConditions(rule.conditions) || {};
+    const out: string[] = [];
+    if (c.minDuration !== undefined && c.maxDuration !== undefined) out.push(`${c.minDuration} à ${c.maxDuration} s`);
+    else if (c.minDuration !== undefined) out.push(`≥ ${c.minDuration} s`);
+    else if (c.maxDuration !== undefined) out.push(`≤ ${c.maxDuration} s`);
+    if (c.fps) out.push(`${c.fps.join(' / ')} i/s`);
+    if (c.minShortSide) out.push(`≥ ${BIN_DEFINITIONS.find((d) => d.side === c.minShortSide)?.label || c.minShortSide + ' px'}`);
+    if (c.orientation) out.push({ horizontal: 'horizontal', vertical: 'vertical', square: 'carré' }[c.orientation]);
+    if (c.pathContains) out.push(`chemin : ${c.pathContains.join(', ')}`);
+    if (c.dateFrom && c.dateTo) out.push(`du ${c.dateFrom} au ${c.dateTo}`);
+    else if (c.dateFrom) out.push(`depuis le ${c.dateFrom}`);
+    else if (c.dateTo) out.push(`jusqu'au ${c.dateTo}`);
+    const a = cleanBinActions(rule.actions);
+    if (a?.label !== undefined) out.push(`libellé ${PREMIERE_LABELS[a.label]}`);
+    if (a?.rename) out.push(`renommé « ${a.rename} »`);
+    if (a?.comment) out.push('commentaire');
+    return out;
+}
+/** Définitions proposées (plus petit côté de l'image) */
+export const BIN_DEFINITIONS = [
+    { side: 720, label: 'HD 720' },
+    { side: 1080, label: 'Full HD' },
+    { side: 1440, label: '2,5K' },
+    { side: 2160, label: '4K' },
+    { side: 3160, label: '6K' },
+    { side: 4320, label: '8K' },
+];
+/** Champs texte du formulaire <-> conditions et actions */
+export interface BinExtrasForm {
+    minDuration: string; maxDuration: string; fps: string; minShortSide: string; orientation: string;
+    pathContains: string; dateFrom: string; dateTo: string; label: string; rename: string; comment: string;
+}
+export function binExtrasToForm(rule: BinRule): BinExtrasForm {
+    const c = cleanBinConditions(rule.conditions) || {};
+    const a = cleanBinActions(rule.actions) || {};
+    return {
+        minDuration: c.minDuration !== undefined ? String(c.minDuration) : '',
+        maxDuration: c.maxDuration !== undefined ? String(c.maxDuration) : '',
+        fps: (c.fps || []).join(', '),
+        minShortSide: c.minShortSide ? String(c.minShortSide) : '',
+        orientation: c.orientation || '',
+        pathContains: (c.pathContains || []).join(', '),
+        dateFrom: c.dateFrom || '',
+        dateTo: c.dateTo || '',
+        label: a.label !== undefined ? String(a.label) : '',
+        rename: a.rename || '',
+        comment: a.comment || '',
+    };
+}
+export function binExtrasFromForm(f: BinExtrasForm): { conditions?: BinConditions; actions?: BinActions } {
+    const n = (v: string) => (v.trim() === '' ? undefined : parseFloat(v.replace(',', '.')));
+    const list = (v: string) => v.split(/[;,]+/).map((x) => x.trim()).filter(Boolean);
+    return {
+        conditions: cleanBinConditions({
+            minDuration: n(f.minDuration),
+            maxDuration: n(f.maxDuration),
+            // « 25 / 50 », « 25; 50 », « 25, 50 » ; « 23,976 » est une seule cadence
+            fps: f.fps.split(/[;\/\s]+|,\s+/).map((x) => x.trim().replace(',', '.')).filter(Boolean).map(Number),
+            minShortSide: n(f.minShortSide),
+            orientation: f.orientation,
+            pathContains: list(f.pathContains),
+            dateFrom: f.dateFrom,
+            dateTo: f.dateTo,
+        }),
+        actions: cleanBinActions({ label: f.label === '' ? undefined : parseInt(f.label, 10), rename: f.rename, comment: f.comment }),
+    };
+}
+
 /** Forme partagée d'une arborescence : sans identifiants internes, pour comparer et exporter */
 function portableBinRules(rules: BinRule[]) {
     return rules.map((r) => ({
@@ -1497,7 +1792,11 @@ function portableBinRules(rules: BinRule[]) {
         color: r.color,
         extensions: r.extensions,
         keywords: r.keywords && r.keywords.length ? r.keywords : undefined,
-        subs: r.subBins && r.subBins.length ? r.subBins.map((s) => ({ name: s.name, keywords: s.keywords })) : undefined,
+        subs: r.subBins && r.subBins.length
+            ? r.subBins.map((s) => (s.folder ? { name: s.name, keywords: s.keywords, folder: s.folder } : { name: s.name, keywords: s.keywords }))
+            : undefined,
+        conditions: cleanBinConditions(r.conditions),
+        actions: cleanBinActions(r.actions),
     }));
 }
 export function sameBinSetup(a: BinRule[], b: BinRule[]): boolean {
@@ -1533,8 +1832,14 @@ export function parseBinPresetCode(code: string): BinPreset {
             extensions: parseExtensionsInput(list(r.extensions).join(',')),
             keywords: list(r.keywords),
             subBins: (Array.isArray(r.subs) ? r.subs : [])
-                .map((s: any, j: number) => ({ id: `sub-${stamp}-${i}-${j}`, name: String(s?.name || '').trim().toUpperCase().slice(0, 60), keywords: list(s?.keywords) }))
-                .filter((s: SubBin) => s.name && s.keywords.length > 0),
+                .map((s: any, j: number) => {
+                    const sub: SubBin = { id: `sub-${stamp}-${i}-${j}`, name: String(s?.name || '').trim().toUpperCase().slice(0, 60), keywords: list(s?.keywords) };
+                    if (typeof s?.folder === 'string' && s.folder.trim()) sub.folder = s.folder.trim().slice(0, 60);
+                    return sub;
+                })
+                .filter((s: SubBin) => s.name && (s.keywords.length > 0 || s.folder)),
+            conditions: cleanBinConditions(r.conditions),
+            actions: cleanBinActions(r.actions),
             criteria: {},
         };
     });
@@ -1546,6 +1851,647 @@ export function parseBinPresetCode(code: string): BinPreset {
         musicThreshold: isFinite(threshold) && threshold > 0 ? Math.round(threshold) : DEFAULT_MUSIC_SFX_THRESHOLD,
     };
 }
+/** Mots-clés qui relient un chutier existant d'un autre nom à un rôle : les mêmes que le tri */
+export const BIN_ROLE_KEYWORDS: Record<BinRole, { keys: string[]; exclude: string[] }> = {
+    seq: { keys: ['seq'], exclude: [] },
+    rushes: { keys: ['rush', 'camera', 'cam'], exclude: [] },
+    music: { keys: ['musique', 'music'], exclude: ['sfx', 'bruitage'] },
+    sfx: { keys: ['sfx', 'bruitage', 'sound design'], exclude: ['musique', 'music'] },
+    assets: { keys: ['asset', 'cache', 'graph', 'titre', 'habillage', 'logo'], exclude: [] },
+    exports: { keys: ['export', 'validation', 'master', 'rendu'], exclude: [] },
+};
+/** Chutier géré par Premiere ou un autre outil (modèles d'animations graphiques, Animation Composer, Kiru) */
+export function isProtectedBinName(name: string): boolean {
+    const lower = name.toLowerCase();
+    return lower.includes('animations graphiques') || lower.includes('motion graphics template') || lower.includes('animation composer') || lower.startsWith('kiru');
+}
+/** Ancien chutier « son seul » ou mixte musique + SFX : le tri le vide puis le supprime */
+export function isLegacyBinName(name: string): boolean {
+    const lower = name.toLowerCase();
+    if (lower.indexOf('son seul') !== -1 || lower.indexOf('son_seul') !== -1) return true;
+    // « 02_SON_TOURNAGE », mais pas « Rushes Tournage »
+    if (lower.indexOf('tournage') !== -1 && lower.indexOf('son') !== -1) return true;
+    const hasMusic = lower.indexOf('musique') !== -1 || lower.indexOf('music') !== -1;
+    const hasSfx = lower.indexOf('sfx') !== -1 || lower.indexOf('bruitage') !== -1;
+    return hasMusic && hasSfx;
+}
+/** Mot-clé tiré d'un nom de chutier : « 01_INTERVIEWS » -> « interviews » (numérotation retirée) */
+export function binKeywordFromName(name: string): string {
+    const lower = name.trim().toLowerCase();
+    return lower.replace(/^[\d\s._-]+/, '').trim() || lower;
+}
+export interface ProjectBinNode {
+    name: string;
+    children: ProjectBinNode[];
+}
+const ADOPTED_BIN_COLORS = ['#14b8a6', '#f97316', '#a855f7', '#22c55e', '#eab308', '#0ea5e9', '#ef4444', '#84cc16'];
+/**
+ * Reprend dans l'arborescence du panneau les chutiers déjà présents à la racine d'un projet (panneau installé en
+ * cours de projet) : une règle reconnue (même nom, sinon mots-clés du tri) prend le vrai nom du chutier et ses
+ * sous-chutiers ; un chutier non reconnu devient une règle personnalisée qui reçoit les fichiers dont le nom contient
+ * le sien. Les règles sans chutier dans le projet restent (créées au premier tri).
+ */
+export function adoptProjectBins(
+    rules: BinRule[],
+    bins: ProjectBinNode[],
+    opts: { fromDisk?: boolean } = {}
+): { rules: BinRule[]; renamed: string[]; added: string[]; subsAdded: number; skipped: string[]; pathsLinked: number } {
+    const out: BinRule[] = JSON.parse(JSON.stringify(rules));
+    const stamp = Date.now();
+    const used = new Set<number>();
+    const linked = new Map<BinRule, ProjectBinNode>();
+    const renamed: string[] = [];
+    const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+    // 1. même nom
+    for (const rule of out) {
+        const i = bins.findIndex((b, j) => !used.has(j) && same(b.name, rule.binName));
+        if (i >= 0) {
+            used.add(i);
+            linked.set(rule, bins[i]);
+        }
+    }
+    // 2. mots-clés du rôle, comme le tri (un ancien chutier mixte n'est jamais pris)
+    for (const rule of out) {
+        const role = roleOfRule(rule);
+        if (linked.has(rule) || !role) continue;
+        const kw = BIN_ROLE_KEYWORDS[role];
+        const i = bins.findIndex((b, j) => {
+            if (used.has(j) || isLegacyBinName(b.name) || isProtectedBinName(b.name)) return false;
+            const lower = b.name.toLowerCase();
+            return !kw.exclude.some((x) => lower.includes(x)) && kw.keys.some((k) => lower.includes(k));
+        });
+        if (i >= 0) {
+            used.add(i);
+            linked.set(rule, bins[i]);
+            renamed.push(`${rule.binName} → ${bins[i].name}`);
+            rule.binName = bins[i].name;
+        }
+    }
+    let subsAdded = 0;
+    const subsOf = (node: ProjectBinNode, existing: SubBin[], key: string): SubBin[] => {
+        const list = [...existing];
+        node.children.forEach((c, j) => {
+            if (list.some((x) => same(x.name, c.name))) return;
+            const sub: SubBin = { id: `sub-${stamp}-${key}-${j}`, name: c.name, keywords: [binKeywordFromName(c.name)] };
+            if (opts.fromDisk) sub.folder = c.name;
+            list.push(sub);
+            subsAdded++;
+        });
+        return list;
+    };
+    // dossier du disque : un fichier rangé dans un dossier de ce nom va dans le chutier, quel que soit son nom
+    let pathsLinked = 0;
+    const folderPiece = (name: string) => `/${name.toLowerCase()}/`;
+    const withFolder = (c: BinConditions | undefined, name: string): BinConditions => {
+        const piece = folderPiece(name);
+        const paths = (c?.pathContains || []).filter((x) => x.toLowerCase() !== piece);
+        return { ...(c || {}), pathContains: [...paths, piece] };
+    };
+    out.forEach((rule, i) => {
+        const node = linked.get(rule);
+        if (node && node.children.length) rule.subBins = subsOf(node, rule.subBins || [], String(i));
+        if (node && opts.fromDisk && !(rule.conditions?.pathContains || []).some((x) => x.toLowerCase() === folderPiece(node.name))) {
+            rule.conditions = withFolder(rule.conditions, node.name);
+            pathsLinked++;
+        }
+    });
+    // 3. chutiers non reconnus : règles personnalisées
+    const added: string[] = [];
+    const skipped: string[] = [];
+    bins.forEach((b, j) => {
+        if (used.has(j) || isProtectedBinName(b.name)) return;
+        if (isLegacyBinName(b.name)) return void skipped.push(b.name);
+        out.push({
+            id: `bin-${stamp}-p${j}`,
+            binName: b.name,
+            color: ADOPTED_BIN_COLORS[added.length % ADOPTED_BIN_COLORS.length],
+            description: 'Chutier repris du projet',
+            extensions: [],
+            keywords: [binKeywordFromName(b.name)],
+            subBins: subsOf(b, [], `p${j}`),
+            ...(opts.fromDisk ? { conditions: withFolder(undefined, b.name) } : {}),
+            criteria: {},
+        });
+        added.push(b.name);
+    });
+    return { rules: out, renamed, added, subsAdded, skipped, pathsLinked };
+}
+
+/** Chutiers du projet ouvert (3 niveaux au plus) et chemin du .prproj */
+export async function readProjectBinTree(): Promise<{ success: boolean; projectPath?: string; bins?: ProjectBinNode[]; error?: string }> {
+    const script = `
+    (function() {
+      try {
+        if (!app.project || !app.project.rootItem) return JSON.stringify({ success: false, error: "Aucun projet ouvert dans Premiere Pro" });
+        var count = 0;
+        function walk(bin, depth) {
+          var out = [], kids = bin.children;
+          for (var i = 0; i < kids.numItems && count < 500; i++) {
+            var c = kids[i];
+            if (c.type !== ProjectItemType.BIN) continue;
+            count++;
+            out.push({ name: String(c.name), children: depth < 3 ? walk(c, depth + 1) : [] });
+          }
+          return out;
+        }
+        var bins = walk(app.project.rootItem, 1);
+        return JSON.stringify({ success: true, projectPath: String(app.project.path || ""), bins: bins });
+      } catch (err) {
+        return JSON.stringify({ success: false, error: err.toString() });
+      }
+    })();
+  `;
+    return evalExtendScript(script, 30000);
+}
+
+/** Nom de dossier valide sous Windows et macOS */
+export function safeFolderName(name: string): string {
+    return name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/, '').trim() || '_';
+}
+/** Crée dans le dossier de rangement les dossiers (vides) des chutiers ; rien n'est déplacé ni supprimé */
+export function createBinFolders(dir: string, bins: ProjectBinNode[]): { dir: string; created: number; existing: number } {
+    const fs = nodeRequire('fs');
+    const path = nodeRequire('path');
+    if (!fs || !path) throw new Error('accès aux fichiers indisponible');
+    let created = 0, existing = 0;
+    const make = (parent: string, nodes: ProjectBinNode[]) => {
+        for (const n of nodes) {
+            const target = path.join(parent, safeFolderName(n.name));
+            if (fs.existsSync(target)) existing++;
+            else {
+                fs.mkdirSync(target, { recursive: true });
+                created++;
+            }
+            make(target, n.children);
+        }
+    };
+    make(dir, bins);
+    return { dir, created, existing };
+}
+
+/** Sous-dossiers d'un dossier du disque (3 niveaux), pour en faire une arborescence de chutiers */
+export function readDiskFolderTree(dir: string, depth = 3): ProjectBinNode[] {
+    const fs = nodeRequire('fs');
+    const path = nodeRequire('path');
+    if (!fs || !path) throw new Error('accès aux fichiers indisponible');
+    let count = 0;
+    const walk = (d: string, level: number): ProjectBinNode[] => {
+        let entries: any[] = [];
+        try {
+            entries = fs.readdirSync(d, { withFileTypes: true });
+        } catch {
+            return [];
+        }
+        return entries
+            .filter((e) => e.isDirectory() && !/^[.$~]|^__MACOSX$|^System Volume Information$/i.test(e.name) && count++ < 500)
+            .sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }))
+            .map((e) => ({ name: e.name, children: level < depth ? walk(path.join(d, e.name), level + 1) : [] }));
+    };
+    return walk(dir, 1);
+}
+
+// ---------- Rangement des fichiers sur le disque, à l'image des chutiers ----------
+export type DiskSortMode = 'off' | 'copy' | 'move';
+export interface DiskSortSettings {
+    mode: DiskSortMode;
+    /** dossier de rangement choisi par projet (clé : chemin du .prproj) ; sinon le dossier du projet */
+    roots: Record<string, string>;
+}
+const DISK_SORT_KEY = 'cutflow.diskSort';
+export function loadDiskSort(): DiskSortSettings {
+    try {
+        const raw = JSON.parse(localStorage.getItem(DISK_SORT_KEY) || '{}');
+        return { mode: ['copy', 'move'].includes(raw.mode) ? raw.mode : 'off', roots: raw.roots && typeof raw.roots === 'object' ? raw.roots : {} };
+    } catch {
+        return { mode: 'off', roots: {} };
+    }
+}
+export function saveDiskSort(s: DiskSortSettings) {
+    try {
+        localStorage.setItem(DISK_SORT_KEY, JSON.stringify(s));
+    } catch {}
+}
+const projectKey = (projectPath: string) => projectPath.replace(/\\/g, '/').toLowerCase();
+export function diskRootFor(projectPath: string, s: DiskSortSettings = loadDiskSort()): string {
+    const custom = s.roots[projectKey(projectPath)];
+    if (custom) return custom;
+    const cut = Math.max(projectPath.lastIndexOf('/'), projectPath.lastIndexOf('\\'));
+    return cut > 0 ? projectPath.slice(0, cut) : projectPath;
+}
+export function setDiskRootFor(projectPath: string, dir: string | null): DiskSortSettings {
+    const s = loadDiskSort();
+    if (dir) s.roots[projectKey(projectPath)] = dir;
+    else delete s.roots[projectKey(projectPath)];
+    saveDiskSort(s);
+    return s;
+}
+
+export interface BinnedMedia {
+    nodeId: string;
+    path: string;
+    bins: string[]; // chutier, sous-chutier...
+}
+export interface DiskStep {
+    from: string;
+    to: string;
+    nodeIds: string[];
+}
+/** Fichiers à ranger : un par chemin (les sous-éléments du même fichier suivent), sans ceux déjà à leur place */
+export function planDiskPlacement(items: BinnedMedia[], root: string, win: boolean): { steps: DiskStep[]; skipped: string[] } {
+    const sep = win ? '\\' : '/';
+    const norm = (x: string) => {
+        const n = x.replace(/[\\/]+/g, '/').replace(/\/$/, '');
+        return win ? n.toLowerCase() : n;
+    };
+    const groups = new Map<string, BinnedMedia[]>();
+    for (const it of items) {
+        const k = norm(it.path);
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k)!.push(it);
+    }
+    const steps: DiskStep[] = [];
+    const skipped: string[] = [];
+    const cleanRoot = root.replace(/[\\/]+$/, '');
+    const claimed = new Set<string>();
+    const unique = (target: string) => {
+        const dot = target.lastIndexOf('.');
+        const cut = Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'));
+        const [base, ext] = dot > cut ? [target.slice(0, dot), target.slice(dot)] : [target, ''];
+        let candidate = target;
+        for (let i = 2; claimed.has(norm(candidate)); i++) candidate = `${base} (${i})${ext}`;
+        claimed.add(norm(candidate));
+        return candidate;
+    };
+    // les fichiers déjà à leur place gardent leur nom : les autres choisissent après eux
+    groups.forEach((list) => claimed.add(norm(list[0].path)));
+    groups.forEach((list) => {
+        const first = list[0];
+        const file = first.path.split(/[\\/]/).pop() || '';
+        const low = first.path.replace(/\\/g, '/').toLowerCase();
+        // structures de carte (P2, XDCAM, AVCHD, RED) : un clip y est fait de plusieurs fichiers liés
+        if (/\/(contents|xdroot|bpav|private\/avchd|bdmv\/stream)\//.test(low) || /\.(r3d|rdc)$/.test(low)) {
+            skipped.push(`${file} (structure de carte)`);
+            return;
+        }
+        const destDir = [cleanRoot, ...first.bins.map(safeFolderName)].join(sep);
+        const dir = first.path.slice(0, Math.max(first.path.lastIndexOf('/'), first.path.lastIndexOf('\\')));
+        if (norm(dir) === norm(destDir)) {
+            claimed.add(norm(first.path));
+            return;
+        }
+        steps.push({ from: first.path, to: unique(destDir + sep + file), nodeIds: list.map((x) => x.nodeId) });
+    });
+    return { steps, skipped };
+}
+/** Image numérotée suivie ou précédée d'une autre : séquence d'images, à laisser en place */
+function isImageSequenceFrame(file: string): boolean {
+    const fs = nodeRequire('fs');
+    const m = file.match(/^(.*?)(\d{3,})(\.(?:png|jpe?g|tiff?|exr|dpx|tga|bmp|psd|webp))$/i);
+    if (!m || !fs) return false;
+    const n = parseInt(m[2], 10);
+    const at = (k: number) => `${m[1]}${String(k).padStart(m[2].length, '0')}${m[3]}`;
+    return (n > 0 && fs.existsSync(at(n - 1))) || fs.existsSync(at(n + 1));
+}
+/** Même fichier : même taille, mêmes 64 premiers et derniers Ko */
+function sameFileContent(a: string, b: string): boolean {
+    const fs = nodeRequire('fs');
+    try {
+        const sa = fs.statSync(a).size;
+        if (sa !== fs.statSync(b).size) return false;
+        const chunk = Math.min(65536, sa);
+        const read = (f: string, at: number) => {
+            const fd = fs.openSync(f, 'r');
+            try {
+                const buf = nodeRequire('buffer').Buffer.alloc(chunk);
+                fs.readSync(fd, buf, 0, chunk, at);
+                return buf;
+            } finally {
+                fs.closeSync(fd);
+            }
+        };
+        return read(a, 0).equals(read(b, 0)) && read(a, sa - chunk).equals(read(b, sa - chunk));
+    } catch {
+        return false;
+    }
+}
+function freePath(target: string): string {
+    const fs = nodeRequire('fs');
+    const dot = target.lastIndexOf('.');
+    const sepAt = Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'));
+    const [base, ext] = dot > sepAt ? [target.slice(0, dot), target.slice(dot)] : [target, ''];
+    for (let i = 2; i < 1000; i++) {
+        const candidate = `${base} (${i})${ext}`;
+        if (!fs.existsSync(candidate)) return candidate;
+    }
+    return `${base} (${Date.now()})${ext}`;
+}
+
+/** Fichiers du projet (chemin de chutiers, vide à la racine) et chemin du .prproj */
+export async function listBinnedMedia(): Promise<{ success: boolean; projectPath?: string; items?: BinnedMedia[]; error?: string }> {
+    const script = `
+    (function() {
+      try {
+        if (!app.project || !app.project.rootItem) return JSON.stringify({ success: false, error: "Aucun projet ouvert dans Premiere Pro" });
+        var out = [], count = 0;
+        function walk(bin, trail, depth) {
+          var kids = bin.children;
+          for (var i = 0; i < kids.numItems && count < 20000; i++) {
+            var c = kids[i];
+            count++;
+            if (c.type === ProjectItemType.BIN) {
+              if (depth < 5) walk(c, trail.concat([String(c.name)]), depth + 1);
+              continue;
+            }
+            var isSeq = false;
+            try { isSeq = c.isSequence ? c.isSequence() : false; } catch (e) {}
+            if (isSeq) continue;
+            var p = "";
+            try { p = c.getMediaPath(); } catch (e2) {}
+            if (!p) continue;
+            var off = false;
+            try { off = c.isOffline(); } catch (e3) {}
+            if (off) continue;
+            out.push({ nodeId: String(c.nodeId), path: String(p), bins: trail });
+          }
+        }
+        walk(app.project.rootItem, [], 1);
+        return JSON.stringify({ success: true, projectPath: String(app.project.path || ""), items: out });
+      } catch (err) {
+        return JSON.stringify({ success: false, error: err.toString() });
+      }
+    })();
+  `;
+    return evalExtendScript(script, 60000);
+}
+/** Relie plusieurs éléments du projet à leur nouveau fichier ; renvoie ceux que Premiere a refusés */
+export async function relinkMediaBatch(list: { nodeId: string; path: string }[]): Promise<{ success: boolean; ok?: number; failed?: string[]; error?: string }> {
+    if (!list.length) return { success: true, ok: 0, failed: [] };
+    const script = `
+    (function() {
+      try {
+        var LIST = ${JSON.stringify(list)};
+        var want = {}, left = 0;
+        for (var i = 0; i < LIST.length; i++) { want[LIST[i].nodeId] = LIST[i].path; left++; }
+        var ok = 0, failed = [];
+        function same(a, b) { return String(a).replace(/\\\\/g, "/").toLowerCase() === String(b).replace(/\\\\/g, "/").toLowerCase(); }
+        function walk(bin, depth) {
+          var kids = bin.children;
+          for (var j = 0; j < kids.numItems && left > 0; j++) {
+            var c = kids[j];
+            if (c.type === ProjectItemType.BIN) { if (depth < 6) walk(c, depth + 1); continue; }
+            var np = want[String(c.nodeId)];
+            if (!np) continue;
+            delete want[String(c.nodeId)];
+            left--;
+            try {
+              if (c.canChangeMediaPath()) c.changeMediaPath(np, true);
+              if (same(c.getMediaPath(), np)) ok++; else failed.push(String(c.nodeId));
+            } catch (e) { failed.push(String(c.nodeId)); }
+          }
+        }
+        walk(app.project.rootItem, 1);
+        for (var k in want) if (want.hasOwnProperty(k)) failed.push(k);
+        return JSON.stringify({ success: true, ok: ok, failed: failed });
+      } catch (err) {
+        return JSON.stringify({ success: false, error: err.toString() });
+      }
+    })();
+  `;
+    return evalExtendScript(script, 120000);
+}
+
+let diskSortBusy = false;
+/**
+ * Range les fichiers des chutiers dans les dossiers du même nom (dossier de rangement du projet), puis relie le
+ * projet aux fichiers rangés. Copie : les originaux restent. Déplacement : remis en place si Premiere refuse de relier.
+ */
+export async function placeProjectMediaOnDisk(mode: 'copy' | 'move', rules: BinRule[]): Promise<{ message: string; isError?: boolean }> {
+    if (diskSortBusy) return { message: '' };
+    diskSortBusy = true;
+    try {
+        const fs = nodeRequire('fs');
+        if (!fs) return { message: 'Accès aux fichiers indisponible', isError: true };
+        const res = await listBinnedMedia();
+        if (!res?.success) return { message: res?.error || 'Premiere n’a pas répondu', isError: true };
+        if (!res.projectPath) return { message: 'Enregistrez d’abord le projet : les fichiers sont rangés à côté du .prproj.', isError: true };
+        const root = diskRootFor(res.projectPath);
+        // seulement les chutiers de l'arborescence : ceux d'autres outils (Kiru, Animation Composer, modèles
+        // d'animations graphiques) gardent leurs fichiers où ces outils les attendent
+        const ruleBins = new Set(rules.map((r) => r.binName.trim().toLowerCase()));
+        const all = res.items || [];
+        const inTree = (it: BinnedMedia) => it.bins.length > 0 && ruleBins.has(it.bins[0].trim().toLowerCase()) && !/\.aegraphic$/i.test(it.path);
+        const items = all.filter(inTree);
+        const plan = planDiskPlacement(items, root, isWindowsPlatform());
+        const skipped = [...plan.skipped];
+        // déplacement : un fichier aussi utilisé hors de l'arborescence (racine, chutier d'un autre outil) reste en
+        // place, sinon cet autre élément passerait hors ligne
+        const pathKey = (x: string) => x.replace(/\\/g, '/').toLowerCase();
+        const sharedOutside = new Set(all.filter((it) => !inTree(it)).map((it) => pathKey(it.path)));
+        const errors: string[] = [];
+        const done: { step: DiskStep; to: string; moved: boolean; made?: boolean }[] = [];
+        for (const step of plan.steps) {
+            const name = step.from.split(/[\\/]/).pop();
+            try {
+                if (!fs.existsSync(step.from)) continue;
+                if (isImageSequenceFrame(step.from)) {
+                    skipped.push(`${name} (séquence d'images)`);
+                    continue;
+                }
+                if (mode === 'move' && sharedOutside.has(pathKey(step.from))) {
+                    skipped.push(`${name} (aussi utilisé hors des chutiers rangés)`);
+                    continue;
+                }
+                const dir = step.to.slice(0, Math.max(step.to.lastIndexOf('/'), step.to.lastIndexOf('\\')));
+                fs.mkdirSync(dir, { recursive: true });
+                let to = step.to;
+                if (fs.existsSync(to)) {
+                    // même contenu : déjà rangé (copie précédente) ; on relie le projet à ce fichier, l'original reste
+                    if (sameFileContent(step.from, to)) {
+                        done.push({ step, to, moved: false });
+                        continue;
+                    }
+                    to = freePath(to);
+                }
+                if (mode === 'copy') {
+                    await fs.promises.copyFile(step.from, to, fs.constants.COPYFILE_EXCL);
+                    done.push({ step, to, moved: false, made: true });
+                } else {
+                    try {
+                        await fs.promises.rename(step.from, to);
+                    } catch (e: any) {
+                        if (e?.code !== 'EXDEV') throw e;
+                        await fs.promises.copyFile(step.from, to, fs.constants.COPYFILE_EXCL);
+                        await fs.promises.unlink(step.from);
+                    }
+                    done.push({ step, to, moved: true });
+                }
+            } catch (e: any) {
+                errors.push(`${name} : ${e?.message || e}`);
+            }
+        }
+        let relink: { success: boolean; failed?: string[]; error?: string };
+        try {
+            relink = await relinkMediaBatch(done.flatMap((d) => d.step.nodeIds.map((nodeId) => ({ nodeId, path: d.to }))));
+        } catch (e: any) {
+            relink = { success: false, error: e?.message || String(e) };
+        }
+        const failed = new Set(relink?.failed || []);
+        // Premiere muet (délai dépassé) : il a pu relier quand même ; on relit le projet avant de défaire quoi que ce soit
+        let linkedNow: Map<string, string> | null = null;
+        if (!relink?.success) {
+            try {
+                const again = await listBinnedMedia();
+                if (again?.success) linkedNow = new Map((again.items || []).map((it) => [it.nodeId, pathKey(it.path)]));
+            } catch {}
+        }
+        const isLinked = (d: (typeof done)[number]) =>
+            relink?.success
+                ? !d.step.nodeIds.some((id) => failed.has(id))
+                : !!linkedNow && d.step.nodeIds.every((id) => linkedNow!.get(id) === pathKey(d.to));
+        let restored = 0;
+        for (const d of done) {
+            // reliaison refusée : un fichier déplacé revient à sa place, une copie faite ici est retirée
+            if (isLinked(d)) continue;
+            // élément relié à moitié (un des doublons a suivi) : le fichier reste où le projet l'attend désormais
+            if (linkedNow ? d.step.nodeIds.some((id) => linkedNow!.get(id) === pathKey(d.to)) : false) continue;
+            try {
+                if (d.moved) {
+                    try {
+                        await fs.promises.rename(d.to, d.step.from);
+                    } catch (e: any) {
+                        if (e?.code !== 'EXDEV') throw e;
+                        await fs.promises.copyFile(d.to, d.step.from, fs.constants.COPYFILE_EXCL);
+                        await fs.promises.unlink(d.to);
+                    }
+                } else if (d.made) await fs.promises.unlink(d.to);
+            } catch {}
+            restored++;
+        }
+        const okCount = done.length - restored;
+        const parts: string[] = [];
+        if (okCount) parts.push(`${okCount} fichier(s) ${mode === 'copy' ? 'copié(s)' : 'déplacé(s)'} dans ${root}, projet relié`);
+        if (restored) parts.push(`${restored} non relié(s) par Premiere${mode === 'move' ? ', remis à leur place' : ''}`);
+        if (skipped.length) parts.push(`laissé(s) en place : ${skipped.slice(0, 5).join(', ')}${skipped.length > 5 ? '…' : ''}`);
+        if (errors.length) parts.push(`erreur(s) : ${errors.slice(0, 3).join(' ; ')}`);
+        if (!relink?.success && restored) parts.push(`reliaison impossible : ${relink?.error || 'Premiere n’a pas répondu'}`);
+        return { message: parts.length ? parts.join(' · ') + '.' : '', isError: errors.length > 0 || (!relink?.success && restored > 0) };
+    } finally {
+        diskSortBusy = false;
+    }
+}
+
+// ---------- Dossier surveillé : import et tri de ce qui y arrive ----------
+const WATCH_FOLDER_KEY = 'cutflow.watchFolder';
+export interface WatchFolderSettings {
+    path: string;
+    active: boolean;
+    /** seuls les fichiers arrivés après ce moment sont importés */
+    since: number;
+}
+export function loadWatchFolder(): WatchFolderSettings {
+    try {
+        const raw = JSON.parse(localStorage.getItem(WATCH_FOLDER_KEY) || '{}');
+        return { path: typeof raw.path === 'string' ? raw.path : '', active: raw.active === true, since: Number(raw.since) || 0 };
+    } catch {
+        return { path: '', active: false, since: 0 };
+    }
+}
+export function saveWatchFolder(w: WatchFolderSettings) {
+    try {
+        localStorage.setItem(WATCH_FOLDER_KEY, JSON.stringify(w));
+    } catch {}
+}
+/** Téléchargement en cours (Chrome, Firefox, Safari, Edge...) ou fichier caché */
+export function isPendingDownload(name: string): boolean {
+    return /\.(crdownload|part|partial|download|tmp|opdownload|!ut|ytdl|aria2)$/i.test(name) || /^[.~]/.test(name) || /^desktop\.ini$|^thumbs\.db$/i.test(name);
+}
+/** Extensions importées depuis le dossier surveillé (jamais de projet .prproj / .aep, qui ouvriraient une fenêtre) */
+export function importableExtensions(rules: BinRule[]): Set<string> {
+    const set = new Set<string>();
+    [...DEFAULT_BIN_RULES, ...rules].forEach((r) => r.extensions.forEach((e) => set.add(e.toLowerCase())));
+    ['mxf', 'wav', 'mp3', 'png', 'jpg', 'mov', 'mp4'].forEach((e) => set.add(e));
+    ['prproj', 'aep', 'mogrt', '*', ''].forEach((e) => set.delete(e));
+    return set;
+}
+/**
+ * Nouveaux fichiers terminés du dossier surveillé : arrivés après `since`, taille inchangée depuis le passage
+ * précédent (`pending` garde les tailles vues) et sans téléchargement en cours à côté.
+ */
+export function scanWatchFolder(dir: string, since: number, pending: Map<string, number>, processed: Set<string>): { file: string; time: number }[] {
+    const fs = nodeRequire('fs');
+    const path = nodeRequire('path');
+    const names: string[] = fs.readdirSync(dir);
+    const ready: { file: string; time: number }[] = [];
+    const now = Date.now();
+    for (const name of names) {
+        if (isPendingDownload(name)) continue;
+        const file = path.join(dir, name);
+        if (processed.has(file)) continue;
+        let st: any;
+        try {
+            st = fs.statSync(file);
+        } catch {
+            continue;
+        }
+        if (!st.isFile()) continue;
+        const time = Math.max(st.mtimeMs || 0, st.birthtimeMs || 0);
+        if (time <= since) continue;
+        // Firefox crée le fichier vide et écrit dans « nom.part » ; on attend que la taille ne bouge plus
+        if (st.size === 0 || names.includes(name + '.part') || names.includes(name + '.crdownload')) continue;
+        if (pending.get(file) === st.size && now - st.mtimeMs > 1500) {
+            pending.delete(file);
+            ready.push({ file, time });
+        } else pending.set(file, st.size);
+    }
+    return ready;
+}
+/** Décompresse une archive zip dans un dossier du même nom ; renvoie les fichiers obtenus */
+export async function unzipArchive(zip: string): Promise<string[]> {
+    const fs = nodeRequire('fs');
+    const path = nodeRequire('path');
+    const cp = nodeRequire('child_process');
+    let dest = zip.replace(/\.zip$/i, '');
+    for (let i = 2; fs.existsSync(dest); i++) dest = `${zip.replace(/\.zip$/i, '')} (${i})`;
+    fs.mkdirSync(dest, { recursive: true });
+    const run = (cmd: string, args: string[]) =>
+        new Promise<void>((resolve, reject) =>
+            cp.execFile(cmd, args, { windowsHide: true, timeout: 10 * 60 * 1000 }, (err: any) => (err ? reject(err) : resolve()))
+        );
+    if (isWindowsPlatform()) {
+        const sysRoot = nodeRequire('process')?.env?.SystemRoot || 'C:\\Windows';
+        const tar = path.join(sysRoot, 'System32', 'tar.exe');
+        await run(fs.existsSync(tar) ? tar : 'tar', ['-xf', zip, '-C', dest]);
+    } else await run('/usr/bin/ditto', ['-x', '-k', zip, dest]);
+    const out: string[] = [];
+    const walk = (d: string, level: number) => {
+        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+            if (e.name === '__MACOSX' || e.name.startsWith('.')) continue;
+            const full = path.join(d, e.name);
+            if (e.isDirectory()) {
+                if (level < 5) walk(full, level + 1);
+            } else out.push(full);
+        }
+    };
+    walk(dest, 1);
+    return out;
+}
+/** Importe des fichiers à la racine du projet (le tri les range ensuite) */
+export async function importFilesToRoot(files: string[]): Promise<{ success: boolean; error?: string }> {
+    const script = `
+    (function() {
+      try {
+        if (!app.project) return JSON.stringify({ success: false, error: "Aucun projet ouvert dans Premiere Pro" });
+        var ok = app.project.importFiles(${JSON.stringify(files)}, true, app.project.rootItem, false);
+        if (ok === false) return JSON.stringify({ success: false, error: "Import refusé par Premiere Pro" });
+        return JSON.stringify({ success: true });
+      } catch (err) {
+        return JSON.stringify({ success: false, error: err.toString() });
+      }
+    })();
+  `;
+    return evalExtendScript(script, 300000);
+}
+
 /** Renomme un chutier racine du projet (utilisé quand on renomme une règle) */
 export async function renamePremiereBin(
   oldName: string,
@@ -3438,18 +4384,75 @@ async function searchYoutubeNow(ytdlp: string, query: string, count: number): Pr
     throw new Error(last.replace(/^ERROR:\s*/, '') || 'recherche impossible');
   }
   const data = JSON.parse(res.stdout);
-  return (data.entries || [])
-    .filter((e: any) => e && e.id)
+  return youtubeEntriesToResults(data.entries);
+}
+
+/** Entrées « à plat » de yt-dlp (recherche, playlist, chaîne) -> résultats ; vidéos privées ou supprimées écartées */
+export function youtubeEntriesToResults(entries: any[]): YoutubeSearchResult[] {
+  const seen = new Set<string>();
+  return (entries || [])
+    .filter((e: any) => e && e.id && !/^\[(private|deleted|unavailable)/i.test(e.title || '') && !seen.has(String(e.id)) && seen.add(String(e.id)))
     .map((e: any) => ({
       id: String(e.id),
-      url: e.url && /^https?:/.test(e.url) ? e.url : `https://www.youtube.com/watch?v=${e.id}`,
+      url: e.url && /^https?:/.test(e.url) && !/\/playlist\?/.test(e.url) ? e.url : `https://www.youtube.com/watch?v=${e.id}`,
       title: e.title || e.id,
       channel: e.channel || e.uploader || '',
       durationSec: e.duration || 0,
       views: e.view_count || 0,
       thumbnail: `https://i.ytimg.com/vi/${e.id}/mqdefault.jpg`,
-      live: e.live_status === 'is_live' || (!e.duration && /live|direct|radio/i.test(e.title || '')),
+      live: e.live_status === 'is_live' || e.live_status === 'is_upcoming' || (!e.duration && /live|direct|radio/i.test(e.title || '')),
     }));
+}
+
+/**
+ * Lien de playlist YouTube (list=…), ou d'une chaîne (onglet vidéos, shorts, directs) : `video` vaut true si le lien
+ * désigne aussi une vidéo précise (watch?v=…&list=…, youtu.be/…?list=…).
+ */
+export function youtubeListLink(link: string): { list: boolean; video: boolean } {
+  const u = link.trim();
+  if (!/^(https?:\/\/)?([\w-]+\.)*(youtube\.com|youtu\.be)\//i.test(u)) return { list: false, video: false };
+  const video = /[?&]v=[\w-]{6,}/.test(u) || /youtu\.be\/[\w-]{6,}/i.test(u) || /\/shorts\/[\w-]{6,}/i.test(u);
+  const listId = (u.match(/[?&]list=([\w-]+)/) || [])[1] || '';
+  // WL (à regarder plus tard) et LL (vidéos aimées) demandent un compte connecté
+  const list = (!!listId && !/^(WL|LL)$/.test(listId)) || /youtube\.com\/(@[\w.-]+|channel\/[\w-]+|c\/[\w.-]+|user\/[\w.-]+)(\/(videos|shorts|streams))?\/?(\?.*)?$/i.test(u);
+  return { list, video };
+}
+
+export const PLAYLIST_MAX = 300;
+/** « Mix » généré par YouTube (list=RD…) : sans fin, on n'en prend que le début */
+export const MIX_MAX = 50;
+export function youtubePlaylistLimit(link: string): number {
+  return /[?&]list=RD/.test(link) ? MIX_MAX : PLAYLIST_MAX;
+}
+/** Vidéos d'une playlist ou d'une chaîne (300 premières, 50 pour un Mix), sans rien télécharger */
+export async function fetchYoutubePlaylist(
+  ytdlp: string,
+  link: string
+): Promise<{ title: string; channel: string; entries: YoutubeSearchResult[]; truncated: boolean; limit: number }> {
+  const limit = youtubePlaylistLimit(link);
+  const res = await runProcess(
+    ytdlp,
+    ['-J', '--flat-playlist', '--yes-playlist', '--playlist-end', String(limit), '--no-warnings', '--socket-timeout', '20', '--encoding', 'utf-8', ...bundledDenoArgs(), '--', link.trim()],
+    YTDLP_READ_TIMEOUT_MS
+  );
+  if (res.code !== 0) {
+    const last = res.stderr.trim().split(/\r?\n/).pop() || '';
+    throw new Error(last.replace(/^ERROR:\s*/, '') || 'playlist illisible');
+  }
+  const data = JSON.parse(res.stdout);
+  // chaîne : yt-dlp renvoie parfois les onglets (Vidéos, Shorts) comme entrées ; on descend d'un niveau
+  let raw: any[] = data.entries || [];
+  if (raw.length && raw.every((e: any) => e && e._type === 'playlist' && Array.isArray(e.entries))) raw = raw.flatMap((e: any) => e.entries);
+  // page d'une chaîne : la limite vaut par onglet (Vidéos, Shorts...), on coupe le total
+  const all = youtubeEntriesToResults(raw);
+  const entries = all.slice(0, limit);
+  return {
+    title: data.title || 'Playlist',
+    channel: data.channel || data.uploader || '',
+    entries,
+    truncated: all.length > limit || (data.playlist_count || 0) > entries.length || raw.length >= limit,
+    limit,
+  };
 }
 
 /**
@@ -4903,6 +5906,97 @@ export const AutoBinning: React.FC<AutoBinningProps> = ({ rules, onOpenSettings 
 
   const insidePremiere = isRunningInPremiere();
   const isLoopRunningRef = useRef(false);
+  const rulesRef = useRef(rules);
+  rulesRef.current = rules;
+
+  /** Rangement des fichiers sur le disque après un tri (Réglages > Chutier > Fichiers sur le disque) */
+  const diskAfterSort = async (): Promise<{ message: string; isError?: boolean } | null> => {
+    const mode = loadDiskSort().mode;
+    if (mode === 'off') return null;
+    try {
+      return await placeProjectMediaOnDisk(mode, rulesRef.current);
+    } catch (err: any) {
+      return { message: err?.message || String(err), isError: true };
+    }
+  };
+
+  // ---- dossier surveillé : ce qui y arrive est importé (zip décompressés) puis trié ----
+  const [watch, setWatch] = useState<WatchFolderSettings>(loadWatchFolder);
+  const [watchMsg, setWatchMsg] = useState<{ message: string; isError?: boolean; busy?: boolean } | null>(null);
+  const watchRef = useRef(watch);
+  watchRef.current = watch;
+  const updateWatch = (patch: Partial<WatchFolderSettings>) => {
+    const next = { ...watchRef.current, ...patch };
+    saveWatchFolder(next);
+    setWatch(next);
+  };
+  const pickWatchFolder = () => {
+    const cep = (window as any).cep;
+    const pick = cep?.fs?.showOpenDialogEx?.(false, true, 'Dossier à surveiller (Téléchargements...)', watch.path || '', []);
+    if (!pick || pick.err !== 0 || !pick.data?.length) return;
+    updateWatch({ path: pick.data[0], since: Date.now() });
+    setWatchMsg(null);
+  };
+  const toggleWatch = () => {
+    if (!watch.path) return pickWatchFolder();
+    // à l'activation, seuls les fichiers qui arrivent ensuite sont importés
+    updateWatch({ active: !watch.active, since: watch.active ? watch.since : Date.now() });
+    setWatchMsg(null);
+  };
+  useEffect(() => {
+    if (!watch.active || !watch.path || !insidePremiere) return;
+    let cancelled = false;
+    let timer: any = null;
+    const pending = new Map<string, number>();
+    const processed = new Set<string>();
+    const poll = async () => {
+      if (cancelled) return;
+      try {
+        const ready = scanWatchFolder(watch.path, watchRef.current.since, pending, processed);
+        if (ready.length) {
+          ready.forEach((r) => processed.add(r.file));
+          const exts = importableExtensions(rulesRef.current);
+          const files: string[] = [];
+          let unzipped = 0;
+          for (const r of ready) {
+            const ext = (r.file.split('.').pop() || '').toLowerCase();
+            if (ext === 'zip') {
+              setWatchMsg({ message: `Décompression de ${r.file.split(/[\\/]/).pop()}…`, busy: true });
+              const inside = await unzipArchive(r.file);
+              unzipped++;
+              files.push(...inside.filter((f) => exts.has((f.split('.').pop() || '').toLowerCase())));
+            } else if (exts.has(ext)) files.push(r.file);
+          }
+          if (cancelled) return;
+          updateWatch({ since: Math.max(watchRef.current.since, ...ready.map((r) => r.time)) });
+          if (files.length) {
+            setWatchMsg({ message: `Import de ${files.length} fichier(s)…`, busy: true });
+            const imp = await importFilesToRoot(files);
+            if (!imp?.success) throw new Error(imp?.error || 'Import impossible');
+            const binRes = await executeDirectAutoBinningInPremiere(rulesRef.current);
+            const disk = binRes?.success ? await diskAfterSort() : null;
+            const names = files.map((f) => f.split(/[\\/]/).pop()).slice(0, 3).join(', ') + (files.length > 3 ? '…' : '');
+            setWatchMsg({
+              message:
+                `${files.length} fichier(s) importé(s)${unzipped ? ` (${unzipped} zip décompressé(s))` : ''} : ${names}. ` +
+                (binRes?.success ? describeBinningResult(binRes) : `Tri impossible : ${binRes?.error || binRes?.message || ''}`) +
+                (disk?.message ? ' ' + disk.message : ''),
+              isError: !binRes?.success || !!disk?.isError,
+            });
+          } else if (unzipped) setWatchMsg({ message: 'Archive décompressée, mais elle ne contient aucun média importable.' });
+        }
+      } catch (err: any) {
+        if (!cancelled) setWatchMsg({ message: `Dossier surveillé : ${err?.message || err}`, isError: true });
+      } finally {
+        if (!cancelled) timer = setTimeout(poll, 3000);
+      }
+    };
+    poll();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [watch.active, watch.path, insidePremiere]);
   // signature du projet au dernier parcours complet (scans automatiques légers)
   const lastFullRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
 
@@ -4934,9 +6028,10 @@ export const AutoBinning: React.FC<AutoBinningProps> = ({ rules, onOpenSettings 
             setIsExecuting(true);
             const binRes = await executeDirectAutoBinningInPremiere(rules);
             if (binRes && binRes.success && (binRes.movedCount > 0 || binRes.removedBins?.length > 0)) {
+              const disk = await diskAfterSort();
               setLastActionResult({
-                isError: false,
-                message: describeBinningResult(binRes),
+                isError: !!disk?.isError,
+                message: describeBinningResult(binRes) + (disk?.message ? ' ' + disk.message : ''),
               });
               // Rafraîchir les stats
               const updated = await scanPremiereProjectMemory();
@@ -4975,9 +6070,10 @@ export const AutoBinning: React.FC<AutoBinningProps> = ({ rules, onOpenSettings 
       const res = await executeDirectAutoBinningInPremiere(rules);
 
       if (res && res.success) {
+        const disk = await diskAfterSort();
         setLastActionResult({
-          isError: false,
-          message: describeBinningResult(res),
+          isError: !!disk?.isError,
+          message: describeBinningResult(res) + (disk?.message ? ' ' + disk.message : ''),
         });
         const updated = await scanPremiereProjectMemory();
         if (updated?.success) setScanResult(updated);
@@ -5036,6 +6132,41 @@ export const AutoBinning: React.FC<AutoBinningProps> = ({ rules, onOpenSettings 
           <Play className="w-3.5 h-3.5 fill-current" />
           {isExecuting ? 'Classement en cours…' : 'Trier maintenant'}
         </PrimaryButton>
+      </div>
+
+      <div className="rounded-xl border border-white/10 bg-zinc-950/60 p-3 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-white">Dossier surveillé</div>
+            <div className="text-[10px] text-zinc-400 truncate" title={watch.path}>
+              {watch.path || 'Aucun : choisissez par exemple votre dossier Téléchargements'}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <button
+              type="button"
+              onClick={pickWatchFolder}
+              className="px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-semibold transition cursor-pointer"
+            >
+              Choisir…
+            </button>
+            <button
+              type="button"
+              onClick={toggleWatch}
+              disabled={!insidePremiere}
+              className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition cursor-pointer disabled:opacity-40 ${
+                watch.active ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
+              }`}
+            >
+              {watch.active ? 'Activé' : 'Désactivé'}
+            </button>
+          </div>
+        </div>
+        <p className="text-[10px] text-zinc-500">
+          Chaque média qui arrive dans ce dossier est importé dans le projet puis trié ; les zip sont décompressés avant. Les fichiers déjà
+          présents sont ignorés.
+        </p>
+        {watchMsg && <StatusMessage isError={watchMsg.isError} busy={watchMsg.busy} message={watchMsg.message} />}
       </div>
     </section>
   );
@@ -5547,6 +6678,10 @@ export const WebDownloader: React.FC = () => {
   const [searchCount, setSearchCount] = useState<number>(() => readSetting('cutflow.webSearchCount', 10));
   const [results, setResults] = useState<YoutubeSearchResult[] | null>(null);
   const [searchedFor, setSearchedFor] = useState('');
+  // liste affichée = contenu d'une playlist (sinon : résultats de recherche)
+  const [playlist, setPlaylist] = useState<{ title: string; channel: string; truncated: boolean; limit: number } | null>(null);
+  const [isLoadingPlaylist, setIsLoadingPlaylist] = useState(false);
+  const playlistSeqRef = useRef(0);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [selectedResult, setSelectedResult] = useState<string | null>(null);
@@ -5662,11 +6797,54 @@ export const WebDownloader: React.FC = () => {
 
   const isLink = (text: string) => /^(https?:\/\/|www\.|youtu\.?be)/i.test(text.trim());
 
+  /** Contenu d'une playlist (ou d'une chaîne) affiché comme une liste de résultats */
+  const loadPlaylist = async (link: string) => {
+    if (!ytdlp) return;
+    const seq = ++playlistSeqRef.current;
+    setIsLoadingPlaylist(true);
+    setSearchError(null);
+    setResults(null);
+    setPlaylist(null);
+    setSelectedResult(null);
+    try {
+      const pl = await fetchYoutubePlaylist(ytdlp, link);
+      if (seq !== playlistSeqRef.current) return;
+      setResults(pl.entries);
+      setPlaylist({ title: pl.title, channel: pl.channel, truncated: pl.truncated, limit: pl.limit });
+      pl.entries.filter((r) => !r.live).slice(0, 2).forEach((r) => prefetchOnlineMedia(ytdlp, r.url));
+    } catch (err: any) {
+      if (seq === playlistSeqRef.current) setSearchError(`playlist illisible : ${err?.message || err}`);
+    } finally {
+      if (seq === playlistSeqRef.current) setIsLoadingPlaylist(false);
+    }
+  };
+  /** Lien collé : vidéo (formats), playlist (liste), ou les deux (vidéo d'une playlist) */
+  const handleLink = (target = url) => {
+    const link = target.trim();
+    if (!link) return;
+    const kind = youtubeListLink(link);
+    if (kind.list) loadPlaylist(link);
+    else {
+      playlistSeqRef.current++;
+      setPlaylist(null);
+    }
+    if (!kind.list || kind.video) handleAnalyze(link);
+    else {
+      analyzeSeqRef.current++;
+      setInfo(null);
+      setAnalyzeError(null);
+      setIsAnalyzing(false);
+    }
+  };
+
   const handleSearch = async (query = url) => {
     const q = query.trim();
     if (!ytdlp || !q) return;
     setIsSearching(true);
     setSearchError(null);
+    playlistSeqRef.current++;
+    setPlaylist(null);
+    setIsLoadingPlaylist(false);
     setPreviewUrl(null);
     setInfo(null);
     setAnalyzeError(null);
@@ -5684,7 +6862,7 @@ export const WebDownloader: React.FC = () => {
     }
   };
 
-  const handleSubmit = () => (isLink(url) ? handleAnalyze() : handleSearch());
+  const handleSubmit = () => (isLink(url) ? handleLink() : handleSearch());
 
   /** Résultat choisi : analysé comme un lien collé (formats, résolutions), la liste reste affichée */
   const pickResult = (r: YoutubeSearchResult) => {
@@ -5757,6 +6935,17 @@ export const WebDownloader: React.FC = () => {
     e.dataTransfer.setData('text/plain', file);
   };
   const isQueued = (link: string) => jobs.some((j) => j.url === link && ACTIVE_DOWNLOAD_STATUSES.includes(j.status));
+  /** Vidéos de la playlist pas encore téléchargées ni en file */
+  const playlistToFetch = (results || []).filter((r) => !r.live && !isQueued(r.url) && !downloadedFile(r.url));
+  const downloadWholePlaylist = () => {
+    const todo = playlistToFetch;
+    if (!todo.length) return;
+    const stamp = Date.now();
+    setJobs((prev) => [
+      ...prev,
+      ...todo.map((r, i) => ({ id: `dl-${stamp}-${i}-${++downloadSeq}`, url: r.url, title: r.title, format, maxHeight, wav: currentWav, status: 'queued' as const, progress: 0 })),
+    ]);
+  };
   // résultat survolé un instant : son extraction part d'avance, l'aperçu et les formats s'ouvrent alors sans attendre
   const hoverTimerRef = useRef<any>(null);
   const hoverResult = (r: YoutubeSearchResult | null) => {
@@ -6086,7 +7275,7 @@ export const WebDownloader: React.FC = () => {
                 e.preventDefault();
                 setUrl(pasted);
                 setSelectedResult(null);
-                handleAnalyze(pasted);
+                handleLink(pasted);
               }
             }}
             onKeyDown={(e) => e.key === 'Enter' && handleSubmit()}
@@ -6099,9 +7288,9 @@ export const WebDownloader: React.FC = () => {
               {isSearching ? 'Recherche…' : 'Rechercher'}
             </button>
           ) : (
-            <button onClick={() => handleAnalyze()} disabled={!ready || !url.trim() || isAnalyzing} className={ghostButton}>
-              <Sparkles className={`w-3.5 h-3.5 ${isAnalyzing && !selectedResult ? 'animate-pulse' : ''}`} />
-              {isAnalyzing && !selectedResult ? 'Analyse…' : 'Analyser'}
+            <button onClick={() => handleLink()} disabled={!ready || !url.trim() || isAnalyzing || isLoadingPlaylist} className={ghostButton}>
+              <Sparkles className={`w-3.5 h-3.5 ${(isAnalyzing && !selectedResult) || isLoadingPlaylist ? 'animate-pulse' : ''}`} />
+              {(isAnalyzing && !selectedResult) || isLoadingPlaylist ? 'Analyse…' : 'Analyser'}
             </button>
           )}
         </div>
@@ -6120,7 +7309,8 @@ export const WebDownloader: React.FC = () => {
           </div>
         )}
 
-        {searchError && <StatusMessage isError message={`Recherche impossible : ${searchError}`} />}
+        {searchError && <StatusMessage isError message={searchError.startsWith('playlist') ? `Lien illisible : ${searchError}` : `Recherche impossible : ${searchError}`} />}
+        {isLoadingPlaylist && <StatusMessage busy message="Lecture de la playlist…" />}
         {analyzeError && <StatusMessage isError message={`Lien illisible : ${analyzeError}`} />}
 
         {info && !selectedResult && (
@@ -6160,12 +7350,20 @@ export const WebDownloader: React.FC = () => {
         {results && (
           <div className="rounded-xl border border-white/10 bg-zinc-950/60 overflow-hidden">
             <div className="px-3 py-1.5 border-b border-white/10 flex items-center justify-between gap-2 text-[11px]">
-              <span className="text-zinc-400 truncate">
-                {results.length} résultat(s) pour « <span className="text-zinc-200">{searchedFor}</span> »
-              </span>
+              {playlist ? (
+                <span className="text-zinc-400 truncate min-w-0" title={`${playlist.title}${playlist.channel ? ' · ' + playlist.channel : ''}`}>
+                  Playlist « <span className="text-zinc-200">{playlist.title}</span> » · {results.length} vidéo(s)
+                  {playlist.truncated ? ` (les ${playlist.limit} premières)` : ''}
+                </span>
+              ) : (
+                <span className="text-zinc-400 truncate">
+                  {results.length} résultat(s) pour « <span className="text-zinc-200">{searchedFor}</span> »
+                </span>
+              )}
               <button
                 onClick={() => {
                   setResults(null);
+                  setPlaylist(null);
                   setSelectedResult(null);
                   setInfo(null);
                   setPreviewUrl(null);
@@ -6176,7 +7374,42 @@ export const WebDownloader: React.FC = () => {
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
-            {results.length === 0 && <div className="p-4 text-center text-[11px] text-zinc-500">Aucun résultat.</div>}
+            {playlist && results.length > 0 && (
+              <div className="px-3 py-2 border-b border-white/10 flex items-center gap-1.5">
+                <select value={format} onChange={(e) => setFormat(e.target.value as DownloadFormat)} className={selectClass} title="Type de fichier pour toute la playlist">
+                  <option value="video">MP4</option>
+                  <option value="wav">WAV</option>
+                </select>
+                {format === 'video' ? (
+                  <select value={maxHeight} onChange={(e) => setMaxHeight(parseInt(e.target.value, 10))} className={selectClass} title="Résolution maximale (une vidéo moins définie est prise dans sa meilleure qualité)">
+                    {QUALITY_CHOICES.map((h) => (
+                      <option key={h} value={h}>
+                        {h === 2160 ? '4K (2160p)' : `${h}p`}
+                      </option>
+                    ))}
+                    <option value={0}>Meilleure</option>
+                  </select>
+                ) : (
+                  <select value={specKey(currentWav)} onChange={(e) => setWavKey(e.target.value)} className={selectClass} title="Bits et fréquence du WAV">
+                    {WAV_SPECS.map((sp) => (
+                      <option key={specKey(sp)} value={specKey(sp)}>
+                        {wavSpecLabel(sp)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <PrimaryButton
+                  onClick={downloadWholePlaylist}
+                  disabled={playlistToFetch.length === 0}
+                  title="Chaque vidéo de la playlist pas encore téléchargée part dans ce format"
+                  className="flex-1 min-w-0 !px-3 whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5 flex-shrink-0" />
+                  <span className="truncate">{playlistToFetch.length ? `Tout télécharger (${playlistToFetch.length})` : 'Tout est téléchargé'}</span>
+                </PrimaryButton>
+              </div>
+            )}
+            {results.length === 0 && <div className="p-4 text-center text-[11px] text-zinc-500">{playlist ? 'Aucune vidéo disponible dans cette playlist.' : 'Aucun résultat.'}</div>}
             <div className="divide-y divide-white/5">
               {results.map((r) => {
                 const open = selectedResult === r.id;
@@ -9511,6 +10744,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showBinImport, setShowBinImport] = useState(false);
   const [binImportCode, setBinImportCode] = useState('');
   const [binImportError, setBinImportError] = useState<string | null>(null);
+  const [binSyncMsg, setBinSyncMsg] = useState<{ message: string; isError?: boolean; busy?: boolean } | null>(null);
+  const [diskSort, setDiskSort] = useState<DiskSortSettings>(loadDiskSort);
+  const [openProjectPath, setOpenProjectPath] = useState('');
+  useEffect(() => {
+    if (!isOpen || diskSort.mode === 'off' || !isRunningInPremiere()) return;
+    let alive = true;
+    readProjectBinTree()
+      .then((t) => alive && setOpenProjectPath(t?.success ? t.projectPath || '' : ''))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [isOpen, diskSort]);
+  const EMPTY_EXTRAS: BinExtrasForm = { minDuration: '', maxDuration: '', fps: '', minShortSide: '', orientation: '', pathContains: '', dateFrom: '', dateTo: '', label: '', rename: '', comment: '' };
+  const [editExtras, setEditExtras] = useState<BinExtrasForm>(EMPTY_EXTRAS);
+  const [showEditExtras, setShowEditExtras] = useState(false);
   // Sous-chutier en cours de création (subId null) ou de modification
   // Réordonnancement des chutiers par glisser-déposer (poignée à gauche)
   const [dragBinId, setDragBinId] = useState<string | null>(null);
@@ -9632,6 +10881,129 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  // Panneau installé en cours de projet : l'arborescence reprend les chutiers déjà là
+  const handleAdoptProjectBins = async () => {
+    setBinSyncMsg({ message: 'Lecture des chutiers du projet…', busy: true });
+    try {
+      const res = await readProjectBinTree();
+      if (!res?.success) throw new Error(res?.error || 'Premiere n’a pas répondu');
+      const bins = res.bins || [];
+      if (!bins.length) return setBinSyncMsg({ message: 'Le projet n’a encore aucun chutier : l’arborescence du panneau sera créée au premier tri.' });
+      const r = adoptProjectBins(binRules, bins);
+      if (!r.renamed.length && !r.added.length && !r.subsAdded)
+        return setBinSyncMsg({ message: 'L’arborescence correspond déjà aux chutiers du projet.' });
+      const backup: BinPreset = { id: `bin-preset-${Date.now()}`, name: 'Avant reprise du projet', rules: JSON.parse(JSON.stringify(binRules)), musicThreshold };
+      updateBinPresets([...binPresets.filter((p) => p.name !== backup.name), backup]);
+      setSubForm(null);
+      setEditingBinId(null);
+      onUpdateBinRules(r.rules);
+      const parts = [
+        r.renamed.length ? `${r.renamed.length} règle(s) renommée(s) (${r.renamed.join(', ')})` : '',
+        r.added.length ? `${r.added.length} chutier(s) ajouté(s) (${r.added.join(', ')}) : ils reçoivent les fichiers dont le nom contient le leur` : '',
+        r.subsAdded ? `${r.subsAdded} sous-chutier(s) repris` : '',
+      ].filter(Boolean);
+      setBinSyncMsg({
+        message:
+          `${parts.join(' · ')}.` +
+          (r.skipped.length ? ` Ignoré(s), vidé(s) au tri : ${r.skipped.join(', ')}.` : '') +
+          ' L’ancienne arborescence est gardée dans le preset « Avant reprise du projet ».',
+      });
+    } catch (err: any) {
+      setBinSyncMsg({ message: err?.message || String(err), isError: true });
+    }
+  };
+  // Dossiers sur le disque, à côté du .prproj, à l'image des chutiers du projet (ou de l'arborescence avant le tri)
+  const handleCreateBinFolders = async () => {
+    setBinSyncMsg({ message: 'Lecture des chutiers du projet…', busy: true });
+    try {
+      const res = await readProjectBinTree();
+      if (!res?.success) throw new Error(res?.error || 'Premiere n’a pas répondu');
+      if (!res.projectPath) throw new Error('Enregistrez d’abord le projet : les dossiers sont créés à côté du .prproj.');
+      const fromProject = (res.bins || []).length > 0;
+      const bins: ProjectBinNode[] = fromProject
+        ? res.bins!
+        : binRules.map((r) => ({ name: r.binName, children: (r.subBins || []).map((sb) => ({ name: sb.name, children: [] })) }));
+      const out = createBinFolders(diskRootFor(res.projectPath), bins);
+      setBinSyncMsg({
+        message:
+          `${out.created} dossier(s) créé(s)${out.existing ? `, ${out.existing} déjà présent(s)` : ''} dans ${out.dir}` +
+          (fromProject ? ', à l’image des chutiers du projet.' : ', d’après l’arborescence (le projet n’a pas encore de chutiers).') +
+          ' Aucun média n’est déplacé.',
+      });
+    } catch (err: any) {
+      setBinSyncMsg({ message: err?.message || String(err), isError: true });
+    }
+  };
+
+  // Un dossier du disque devient l'arborescence (un chutier par sous-dossier) et le dossier de rangement du projet
+  const handleAdoptDiskFolder = async () => {
+    const cep = (window as any).cep;
+    const pick = cep?.fs?.showOpenDialogEx?.(false, true, 'Dossier dont les sous-dossiers deviennent les chutiers', '', []);
+    if (!pick || pick.err !== 0 || !pick.data?.length) return;
+    const dir: string = pick.data[0];
+    try {
+      const nodes = readDiskFolderTree(dir);
+      if (!nodes.length) return setBinSyncMsg({ message: 'Ce dossier n’a aucun sous-dossier : rien à reprendre.', isError: true });
+      const r = adoptProjectBins(binRules, nodes, { fromDisk: true });
+      const backup: BinPreset = { id: `bin-preset-${Date.now()}`, name: 'Avant reprise du dossier', rules: JSON.parse(JSON.stringify(binRules)), musicThreshold };
+      updateBinPresets([...binPresets.filter((p) => p.name !== backup.name), backup]);
+      setSubForm(null);
+      setEditingBinId(null);
+      onUpdateBinRules(r.rules);
+      let rootMsg = '';
+      if (isRunningInPremiere()) {
+        const t = await readProjectBinTree();
+        if (t?.success && t.projectPath) {
+          setDiskSort(setDiskRootFor(t.projectPath, dir));
+          rootMsg = ' Ce dossier devient le dossier de rangement du projet ouvert.';
+        }
+      }
+      const parts = [
+        r.renamed.length ? `${r.renamed.length} règle(s) renommée(s) (${r.renamed.join(', ')})` : '',
+        r.added.length ? `${r.added.length} chutier(s) ajouté(s) (${r.added.join(', ')})` : '',
+        r.subsAdded ? `${r.subsAdded} sous-chutier(s)` : '',
+      ].filter(Boolean);
+      setBinSyncMsg({
+        message:
+          `${parts.length ? parts.join(' · ') + '. ' : ''}Un fichier rangé dans un de ces dossiers ira dans le chutier du même nom.` +
+          rootMsg +
+          ' L’ancienne arborescence est gardée dans le preset « Avant reprise du dossier ».',
+      });
+    } catch (err: any) {
+      setBinSyncMsg({ message: err?.message || String(err), isError: true });
+    }
+  };
+  const updateDiskMode = (mode: DiskSortMode) => {
+    const s = { ...loadDiskSort(), mode };
+    saveDiskSort(s);
+    setDiskSort(s);
+  };
+  const handlePickDiskRoot = async () => {
+    const t = await readProjectBinTree();
+    if (!t?.success || !t.projectPath) return setBinSyncMsg({ message: 'Ouvrez et enregistrez un projet pour choisir son dossier de rangement.', isError: true });
+    const cep = (window as any).cep;
+    const pick = cep?.fs?.showOpenDialogEx?.(false, true, 'Dossier de rangement des fichiers de ce projet', diskRootFor(t.projectPath), []);
+    if (!pick || pick.err !== 0 || !pick.data?.length) return;
+    setDiskSort(setDiskRootFor(t.projectPath, pick.data[0]));
+    setBinSyncMsg({ message: `Les fichiers de ce projet seront rangés dans ${pick.data[0]}.` });
+  };
+  const handleResetDiskRoot = async () => {
+    const t = await readProjectBinTree();
+    if (!t?.success || !t.projectPath) return;
+    setDiskSort(setDiskRootFor(t.projectPath, null));
+    setBinSyncMsg({ message: `Les fichiers de ce projet seront rangés à côté du .prproj (${diskRootFor(t.projectPath)}).` });
+  };
+  const handlePlaceOnDiskNow = async () => {
+    if (diskSort.mode === 'off') return;
+    setBinSyncMsg({ message: diskSort.mode === 'copy' ? 'Copie des fichiers dans les dossiers…' : 'Déplacement des fichiers dans les dossiers…', busy: true });
+    try {
+      const r = await placeProjectMediaOnDisk(diskSort.mode, binRules);
+      setBinSyncMsg({ message: r.message || 'Tous les fichiers des chutiers sont déjà dans leur dossier.', isError: r.isError });
+    } catch (err: any) {
+      setBinSyncMsg({ message: err?.message || String(err), isError: true });
+    }
+  };
+
   const handleAddBinRule = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newBinName.trim()) return;
@@ -9663,6 +11035,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setEditBinName(bin.binName);
     setEditBinExtensions(bin.extensions.join(', '));
     setEditBinKeywords((bin.keywords || []).join(', '));
+    const extras = binExtrasToForm(bin);
+    setEditExtras(extras);
+    setShowEditExtras(describeBinExtras(bin).length > 0);
     setEditBinError(null);
   };
 
@@ -9680,10 +11055,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       return setEditBinError(`Un autre chutier s'appelle déjà ${name}.`);
     const exts = parseExtensionsInput(editBinExtensions);
     const keywords = parseKeywordsInput(editBinKeywords);
-    if (exts.length === 0 && keywords.length === 0 && roleOfRule(rule) !== 'seq')
-      return setEditBinError('Indiquez au moins une extension (ex : mov, mp4) ou un mot-clé.');
+    const { conditions, actions } = binExtrasFromForm(editExtras);
+    if (exts.length === 0 && keywords.length === 0 && !conditions && roleOfRule(rule) !== 'seq')
+      return setEditBinError('Indiquez au moins une extension (ex : mov, mp4), un mot-clé ou une condition.');
+    const c = conditions;
+    if (c && c.minDuration !== undefined && c.maxDuration !== undefined && c.minDuration > c.maxDuration)
+      return setEditBinError('La durée minimale dépasse la durée maximale.');
+    if (c && c.dateFrom && c.dateTo && c.dateFrom > c.dateTo) return setEditBinError('La date de début est après la date de fin.');
 
-    onUpdateBinRules(binRules.map((r) => (r.id === rule.id ? { ...r, binName: name, extensions: exts, keywords } : r)));
+    onUpdateBinRules(
+      binRules.map((r) => {
+        if (r.id !== rule.id) return r;
+        const next: BinRule = { ...r, binName: name, extensions: exts, keywords, conditions, actions };
+        if (!conditions) delete next.conditions;
+        if (!actions) delete next.actions;
+        return next;
+      })
+    );
     setEditingBinId(null);
     setEditBinError(null);
 
@@ -10050,6 +11438,99 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
                 )}
+                <div className="rounded-lg border border-white/10 bg-zinc-950/60 p-2 space-y-1.5">
+                  <div className="flex items-start gap-1.5">
+                    <span className="w-[4.5rem] flex-shrink-0 pt-0.5 text-[11px] text-zinc-400">Reprendre</span>
+                    <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleAdoptProjectBins}
+                      disabled={!!binSyncMsg?.busy || !isRunningInPremiere()}
+                      title="L’arborescence prend les noms et sous-chutiers déjà présents dans le projet, et ajoute les autres chutiers"
+                      className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                    >
+                      <FolderSync className="w-3 h-3" />
+                      Le projet
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAdoptDiskFolder}
+                      disabled={!!binSyncMsg?.busy}
+                      title="Chaque sous-dossier du dossier choisi devient un chutier ; les fichiers qui y sont rangés iront dans ce chutier"
+                      className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                    >
+                      <FolderTree className="w-3 h-3" />
+                      Un dossier
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCreateBinFolders}
+                      disabled={!!binSyncMsg?.busy || !isRunningInPremiere()}
+                      title="Crée sur le disque un dossier vide par chutier et sous-chutier, dans le dossier de rangement"
+                      className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                    >
+                      <FolderOpen className="w-3 h-3" />
+                      Créer les dossiers
+                    </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="w-[4.5rem] text-[11px] text-zinc-400">Fichiers</span>
+                    <div className="inline-flex rounded-full border border-white/10 bg-zinc-900 p-0.5">
+                      {(
+                        [
+                          ['off', 'Laisser', 'Le tri ne range que les chutiers du projet'],
+                          ['copy', 'Copier', 'Après chaque tri, chaque fichier est copié dans le dossier de son chutier et le projet est relié à la copie ; les originaux restent'],
+                          ['move', 'Déplacer', 'Après chaque tri, chaque fichier est déplacé dans le dossier de son chutier et le projet est relié ; à éviter pour des médias partagés avec d’autres projets'],
+                        ] as [DiskSortMode, string, string][]
+                      ).map(([m, label, tip]) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => updateDiskMode(m)}
+                          title={tip}
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold transition cursor-pointer ${
+                            diskSort.mode === m ? 'bg-cream-300 text-ink' : 'text-zinc-300 hover:text-white'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {diskSort.mode !== 'off' && (
+                      <button
+                        type="button"
+                        onClick={handlePlaceOnDiskNow}
+                        disabled={!!binSyncMsg?.busy || !isRunningInPremiere()}
+                        title="Ranger maintenant les fichiers des chutiers"
+                        className="p-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                      </button>
+                    )}
+                  </div>
+                  {diskSort.mode !== 'off' && openProjectPath && (() => {
+                    const root = diskRootFor(openProjectPath, diskSort);
+                    const custom = root !== diskRootFor(openProjectPath, { mode: diskSort.mode, roots: {} });
+                    return (
+                      <div className="flex items-center gap-1.5 text-[10px] text-zinc-400 min-w-0">
+                        <span className="w-[4.5rem] flex-shrink-0">Dans</span>
+                        <span className="truncate font-mono text-zinc-300" title={root}>
+                          {root}
+                        </span>
+                        <button type="button" onClick={handlePickDiskRoot} className="flex-shrink-0 text-emerald-300 hover:text-emerald-200 underline cursor-pointer">
+                          Changer
+                        </button>
+                        {custom && (
+                          <button type="button" onClick={handleResetDiskRoot} title="Remettre à côté du .prproj" className="flex-shrink-0 text-zinc-400 hover:text-white cursor-pointer">
+                            <RotateCcw className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+                {binSyncMsg && <StatusMessage isError={binSyncMsg.isError} busy={binSyncMsg.busy} message={binSyncMsg.message} />}
                 {showBinImport && (
                   <div className="space-y-1.5">
                     <textarea
@@ -10114,6 +11595,132 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           />
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowEditExtras(!showEditExtras)}
+                        className="flex items-center gap-1 text-[11px] text-cream-300 hover:text-white font-semibold cursor-pointer"
+                      >
+                        <ChevronRight className={`w-3 h-3 transition-transform ${showEditExtras ? 'rotate-90' : ''}`} />
+                        Conditions et actions
+                      </button>
+                      {showEditExtras && (
+                        <div className="space-y-2 pl-1">
+                          <p className="text-[10px] text-zinc-400">
+                            Toutes les conditions remplies doivent être vraies (avec l’extension, si vous en indiquez). Une règle à conditions passe
+                            avant le tri standard.
+                          </p>
+                          <div className="grid grid-cols-2 gap-2">
+                            {(
+                              [
+                                ['minDuration', 'Durée min (s)', '60'],
+                                ['maxDuration', 'Durée max (s)', '3'],
+                                ['fps', 'Cadences (i/s)', '25, 50'],
+                                ['pathContains', 'Chemin contient', 'JOUR_01, A001'],
+                              ] as [keyof BinExtrasForm, string, string][]
+                            ).map(([k, label, ph]) => (
+                              <div key={k}>
+                                <label className="text-[10px] text-zinc-300 block mb-0.5">{label}</label>
+                                <input
+                                  type="text"
+                                  value={editExtras[k]}
+                                  onChange={(e) => setEditExtras({ ...editExtras, [k]: e.target.value })}
+                                  onKeyDown={handleEditKeyDown}
+                                  placeholder={ph}
+                                  className="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                                />
+                              </div>
+                            ))}
+                            <div>
+                              <label className="text-[10px] text-zinc-300 block mb-0.5">Définition minimale</label>
+                              <select
+                                value={editExtras.minShortSide}
+                                onChange={(e) => setEditExtras({ ...editExtras, minShortSide: e.target.value })}
+                                className="w-full bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              >
+                                <option value="">Toutes</option>
+                                {BIN_DEFINITIONS.map((d) => (
+                                  <option key={d.side} value={String(d.side)}>
+                                    {d.label} et plus
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="text-[10px] text-zinc-300 block mb-0.5">Orientation</label>
+                              <select
+                                value={editExtras.orientation}
+                                onChange={(e) => setEditExtras({ ...editExtras, orientation: e.target.value })}
+                                className="w-full bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              >
+                                <option value="">Toutes</option>
+                                <option value="horizontal">Horizontale</option>
+                                <option value="vertical">Verticale</option>
+                                <option value="square">Carrée</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="text-[10px] text-zinc-300 block mb-0.5">Fichier daté du</label>
+                              <input
+                                type="date"
+                                value={editExtras.dateFrom}
+                                onChange={(e) => setEditExtras({ ...editExtras, dateFrom: e.target.value })}
+                                className="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              />
+                            </div>
+                            <div>
+                              <label className="text-[10px] text-zinc-300 block mb-0.5">au</label>
+                              <input
+                                type="date"
+                                value={editExtras.dateTo}
+                                onChange={(e) => setEditExtras({ ...editExtras, dateTo: e.target.value })}
+                                className="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              />
+                            </div>
+                          </div>
+                          <p className="text-[10px] text-zinc-400 pt-1">Actions sur chaque fichier rangé ici par le tri :</p>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="text-[10px] text-zinc-300 block mb-0.5">Libellé de couleur</label>
+                              <select
+                                value={editExtras.label}
+                                onChange={(e) => setEditExtras({ ...editExtras, label: e.target.value })}
+                                className="w-full bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              >
+                                <option value="">Inchangé</option>
+                                {PREMIERE_LABELS.map((l, i) => (
+                                  <option key={l} value={String(i)}>
+                                    {l}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="text-[10px] text-zinc-300 block mb-0.5">Renommer en</label>
+                              <input
+                                type="text"
+                                value={editExtras.rename}
+                                onChange={(e) => setEditExtras({ ...editExtras, rename: e.target.value })}
+                                onKeyDown={handleEditKeyDown}
+                                placeholder="{date} {heure} {nom}"
+                                title="{nom} : nom du fichier · {date} : 2026-11-27 · {heure} : 14h32 · {chutier} : nom du chutier"
+                                className="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                              />
+                            </div>
+                            <div className="col-span-2">
+                              <label className="text-[10px] text-zinc-300 block mb-0.5">Commentaire (colonne Commentaire du projet)</label>
+                              <input
+                                type="text"
+                                value={editExtras.comment}
+                                onChange={(e) => setEditExtras({ ...editExtras, comment: e.target.value })}
+                                onKeyDown={handleEditKeyDown}
+                                placeholder="Cam A, à dérusher"
+                                className="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              />
+                            </div>
+                          </div>
+                          <p className="text-[10px] text-zinc-500">Renommer : {'{nom}'} nom du fichier, {'{date}'} et {'{heure}'} date du fichier, {'{chutier}'} nom du chutier.</p>
+                        </div>
+                      )}
                       {editBinError && <p className="text-[11px] text-red-400">{editBinError}</p>}
                       <div className="flex items-center justify-end gap-1.5">
                         <button
@@ -10193,6 +11800,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {(bin.keywords || []).map((k) => (
                             <span key={`kw-${k}`} className="px-1 rounded bg-cream-300/15 text-[10px] text-cream-300">
                               {k}
+                            </span>
+                          ))}
+                          {describeBinExtras(bin).map((x) => (
+                            <span key={`x-${x}`} className="px-1 rounded bg-emerald-500/15 text-[10px] text-emerald-300">
+                              {x}
                             </span>
                           ))}
                         </div>
@@ -12135,7 +13747,7 @@ export default function App() {
 // ==================== components/AboutMori.tsx ====================
 
 /** Version affichée dans « À propos » : à garder alignée sur CSXS/manifest.xml */
-const APP_VERSION = '2.13.0';
+const APP_VERSION = '2.14.0';
 /** Version de Mori Checker (application autonome) : à garder alignée sur checker/package.json */
 const CHECKER_VERSION = '1.2.0';
 
